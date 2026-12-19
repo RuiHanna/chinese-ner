@@ -55,6 +55,12 @@ class EntityTests(unittest.TestCase):
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_min_length_only_filters_inference(self):
+        dictionary = {"LOC": {"京": 4, "北京": 2}, "PER": {}, "ORG": {}}
+        model = DictionaryNER(dictionary, ["PER", "LOC", "ORG"], min_length=2)
+        self.assertEqual(model.predict("京和北京"), [Entity(2, 4, "LOC", "北京")])
+        self.assertEqual(dictionary["LOC"]["京"], 4)
+
     def test_strict_matches_and_seen_groups(self):
         text = "李华到北京大学"
         person = Entity(0, 2, "PER", "李华")

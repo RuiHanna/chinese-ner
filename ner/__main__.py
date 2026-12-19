@@ -23,7 +23,7 @@ def main() -> None:
     predict.add_argument("--text", required=True)
     evaluate = commands.add_parser("evaluate", help="评价指定方法并保存指标、案例和图表")
     evaluate.add_argument("--methods", choices=METHODS, nargs="+", required=True)
-    evaluate.add_argument("--split", choices=("full", "subset"), required=True)
+    evaluate.add_argument("--split", choices=("validation", "full", "subset"), required=True)
     args = parser.parse_args()
     config = load_config(args.config)
 

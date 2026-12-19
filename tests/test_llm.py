@@ -12,6 +12,21 @@ from ner.llm import LLMNER, parse_response
 
 
 class LLMTests(unittest.TestCase):
+    def test_chunk_context_and_absolute_offsets(self):
+        options = load_config()["llm"] | {
+            "base_url": "http://localhost/v1", "model": "mock",
+            "chunk_characters": 4, "context_characters": 2,
+        }
+        with TemporaryDirectory() as directory:
+            model = LLMNER(options, Path(directory) / "test.sqlite3")
+            with patch.object(model, "_predict_chunk", side_effect=[
+                [Entity(3, 5, "LOC", "北京")],
+                [Entity(1, 3, "LOC", "北京"), Entity(4, 6, "LOC", "上海")],
+            ]) as chunk:
+                entities = model.predict("我想去北京和上海")
+            self.assertEqual([call.args[0] for call in chunk.call_args_list], ["我想去北京和", "去北京和上海"])
+            self.assertEqual(entities, [Entity(3, 5, "LOC", "北京"), Entity(6, 8, "LOC", "上海")])
+
     def test_invalid_positions_types_and_duplicates(self):
         row = {"text": "北京", "label": "LOC", "start": 1, "end": 3}
         result = parse_response("在北京北京", json.dumps({"entities": [

@@ -50,6 +50,12 @@ def recognize(config):
                     paths = config["paths"]
                     artifact = (paths["dictionary"] if method == "dictionary"
                                 else paths["bert_model"] / "ner_settings.json")
+                    if not artifact.is_file():
+                        if method == "dictionary":
+                            st.info("请先运行 python -m ner build-dictionary 生成词典。")
+                        else:
+                            st.info("请将服务器上的最佳模型目录复制到本机配置的 bert_model 路径。")
+                        continue
                     predictor = local_predictor(method, config, artifact.stat().st_mtime_ns)
                 with st.spinner("正在识别"):
                     entities = predictor.predict(text)
@@ -59,7 +65,8 @@ def recognize(config):
             st.markdown(highlighted(text, entities), unsafe_allow_html=True)
             if entities:
                 st.dataframe([asdict(entity) for entity in entities],
-                             column_order=("text", "label", "start", "end"), hide_index=True)
+                             column_order=("text", "label", "start", "end"), hide_index=True,
+                             column_config={"text": "实体", "label": "类别", "start": "起点", "end": "终点"})
             else:
                 st.info("未识别到实体。")
             st.caption("字符位置从 0 开始，左闭右开。")
@@ -71,8 +78,8 @@ def recognize(config):
 
 def show_experiments(config):
     paths = config["paths"]
-    splits = {"subset": "固定测试子集", "full": "完整测试集"}
-    split = st.radio("评价范围", splits, format_func=splits.get, horizontal=True)
+    splits = {"subset": "固定测试子集", "full": "完整测试集", "validation": "验证集"}
+    split = st.radio("评价范围", list(splits), format_func=splits.get, horizontal=True)
     directory = paths["results"] / split
     index = directory / "comparison.json"
     if index.exists():

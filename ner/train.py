@@ -9,6 +9,7 @@ from torch.utils.data import DataLoader
 from transformers import AutoModelForTokenClassification, AutoTokenizer, get_linear_schedule_with_warmup, set_seed
 
 from .bert import CharacterEncoder, IGNORE_INDEX, LABEL_IDS, select_device
+from .config import ROOT
 from .data import sha256
 from .entities import BIO_LABELS, bio_to_entities
 from .evaluation import evaluate
@@ -97,14 +98,19 @@ def train_bert(config: dict) -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     history = []
     best = -1.0
-    git = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    try:
+        git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False)
+        commit = git.stdout.strip() or None
+    except FileNotFoundError:
+        commit = None
+    split_hashes = {name: sha256(data / f"{name}.jsonl") for name in ("train", "validation")}
     write_json(history_path.with_name("run.json"), {
         "seed": config["seed"], "settings": options, "device": str(device), "fp16_active": amp,
         "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
         "pytorch": str(torch.__version__), "cuda_build": torch.version.cuda,
-        "git_commit": git.stdout.strip() or None,
-        "train_sha256": sha256(data / "train.jsonl"),
-        "validation_sha256": sha256(data / "validation.jsonl"),
+        "git_commit": commit,
+        "train_sha256": split_hashes["train"],
+        "validation_sha256": split_hashes["validation"],
     })
     for epoch in range(1, options["max_epochs"] + 1):
         model.train()
@@ -151,6 +157,7 @@ def train_bert(config: dict) -> None:
                 "context_characters": options["context_characters"],
                 "eval_batch_size": options["eval_batch_size"],
                 "best_epoch": epoch,
+                "split_sha256": split_hashes,
             })
         history.append(record)
         write_csv(history_path, list(record), history)

@@ -22,7 +22,8 @@ def load_dictionary(config: dict) -> dict:
 
 def load_predictor(name: str, config: dict):
     if name == "dictionary":
-        return DictionaryNER(load_dictionary(config), config["dictionary"]["tie_break_order"])
+        options = config["dictionary"]
+        return DictionaryNER(load_dictionary(config), options["tie_break_order"], options["min_length"])
     if name == "bert":
         from .bert import BertNER
 

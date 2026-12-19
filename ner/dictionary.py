@@ -16,7 +16,9 @@ def vocabulary(dictionary: dict[str, dict[str, int]]) -> set[tuple[str, str]]:
 
 
 class DictionaryNER:
-    def __init__(self, dictionary: dict, order: list[str]):
+    def __init__(self, dictionary: dict, order: list[str], min_length: int = 1):
+        if type(min_length) is not int or min_length < 1:
+            raise ValueError("词典最短匹配长度必须为正整数")
         if sorted(order) != sorted(ENTITY_TYPES):
             raise ValueError("词典冲突优先级必须包含 PER、LOC、ORG 各一次")
         rank = {label: index for index, label in enumerate(order)}
@@ -25,7 +27,7 @@ class DictionaryNER:
             for word, count in words.items():
                 score = (count, -rank[label])
                 previous = winners.get(word)
-                if word and (previous is None or score > previous[0]):
+                if len(word) >= min_length and (previous is None or score > previous[0]):
                     winners[word] = (score, label)
         self.by_first = defaultdict(list)
         for word, (_, label) in winners.items():

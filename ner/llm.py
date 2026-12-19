@@ -46,11 +46,15 @@ class LLMNER:
         self.options = options
         self.cache = cache
         self.last_cache_hit = False
+        self.last_requests = 0
+        self.last_cached_chunks = 0
         base_url = options["base_url"].strip()
         if not base_url.startswith(("https://", "http://")) or not options["model"].strip():
             raise ValueError("请在 config.toml 的 [llm] 中填写 API base_url 和 model")
         if options["max_attempts"] < 1:
             raise ValueError("LLM max_attempts 必须大于 0")
+        if options["chunk_characters"] < 1 or options["context_characters"] < 0:
+            raise ValueError("LLM 分段长度必须为正，上下文长度必须非负")
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
         load_dotenv(ROOT / ".env")
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -58,6 +62,24 @@ class LLMNER:
             conn.execute("CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, result TEXT NOT NULL)")
 
     def predict(self, text: str) -> list[Entity]:
+        self.last_requests = 0
+        self.last_cached_chunks = 0
+        size = self.options["chunk_characters"]
+        context = self.options["context_characters"]
+        entities = set()
+        for start in range(0, len(text), size):
+            end = min(start + size, len(text))
+            offset = max(0, start - context)
+            chunk = text[offset:end + context]
+            for entity in self._predict_chunk(chunk):
+                # Assign each mention to the segment containing its first character.
+                absolute = offset + entity.start
+                if start <= absolute < end:
+                    entities.add(Entity(absolute, offset + entity.end, entity.label, entity.text))
+        self.last_cache_hit = self.last_requests == 0
+        return sorted(entities)
+
+    def _predict_chunk(self, text: str) -> list[Entity]:
         body = {
             "model": self.options["model"], "temperature": self.options["temperature"],
             "max_tokens": self.options["max_tokens"],
@@ -72,8 +94,8 @@ class LLMNER:
         key = sha256(self.endpoint.encode("utf-8") + b"\0" + payload).hexdigest()
         with closing(sqlite3.connect(self.cache)) as conn:
             cached = conn.execute("SELECT result FROM responses WHERE key = ?", (key,)).fetchone()
-        self.last_cache_hit = cached is not None
         if cached is not None:
+            self.last_cached_chunks += 1
             return parse_response(text, cached[0])
         api_key = os.getenv(self.options["api_key_env"])
         if not api_key:
@@ -92,6 +114,7 @@ class LLMNER:
         attempts = self.options["max_attempts"]
         for attempt in range(attempts):
             try:
+                self.last_requests += 1
                 with urlopen(request, timeout=self.options["timeout"]) as response:
                     message = json.load(response)["choices"][0]["message"]["content"]
                 if not isinstance(message, str):

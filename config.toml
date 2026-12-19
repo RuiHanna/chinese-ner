@@ -27,6 +27,7 @@ url = "https://raw.githubusercontent.com/OYE93/Chinese-NLP-Corpus/master/NER/MSR
 sha256 = "2be8e580bcb22e9086e4403d82a7ec0f6e18019ebef35b0fd52941724bdf89a3"
 
 [dictionary]
+min_length = 2
 tie_break_order = ["PER", "LOC", "ORG"]
 
 [bert]
@@ -49,7 +50,9 @@ inference_device = "cpu"
 base_url = ""
 model = ""
 temperature = 0.0
-max_tokens = 1024
+max_tokens = 2048
+chunk_characters = 96
+context_characters = 12
 timeout = 60
 max_attempts = 3
 retry_delay = 2

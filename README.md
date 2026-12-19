@@ -4,11 +4,19 @@
 
 ## 1. Windows 环境
 
-在仓库根目录执行。Python 版本由 Conda 管理，共用依赖版本在 `requirements.txt`。Windows 中如果 `conda activate` 提示 shell 尚未初始化，可以在 Anaconda Prompt 或执行过 `conda init powershell` 后重开的 PowerShell 中运行。
+在仓库根目录执行。本机已配置仓库内的 `.conda` 环境时，直接执行以下命令。VS Code 可通过「Python: Select Interpreter」选择仓库中的 `.conda\python.exe`。
+
+```powershell
+conda activate .\.conda
+python -m streamlit run app.py
+```
+
+在新电脑上，Python 版本由 Conda 管理，共用依赖版本在 `requirements.txt`。Windows 中如果 `conda activate` 提示 shell 尚未初始化，可以在 Anaconda Prompt 或执行过 `conda init powershell` 后重开的 PowerShell 中运行。
 
 ```powershell
 conda env create -f environment.yml
 conda activate chinese-ner
+$env:PYTHONNOUSERSITE = "1"
 ```
 
 本机安装 CPU 构建。
@@ -29,7 +37,7 @@ python -m pip install -r requirements.txt
 python -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
 ```
 
-如果本机已配好仓库内的 Conda 前缀，可以用 `conda activate .\.conda`。有替代配置时，在子命令之前传入 `--config 路径`。配置中的相对数据和产物路径始终以仓库根目录为基准。
+有替代配置时，在子命令之前传入 `--config 路径`。配置中的相对数据和产物路径始终以仓库根目录为基准。
 
 ## 2. 数据准备与词典
 
@@ -45,7 +53,9 @@ python -m unittest discover -s tests -v
 
 `data/processed` 生成 `train.jsonl`、`validation.jsonl`、`test.jsonl`、`statistics.json` 和 `manifest.json`。JSONL 每行有稳定的样本 ID、原文和逐字符 BIO 标签。清单包含种子、文件校验值和不放回抽取的测试子集 ID。默认子集 200 条，可在配置调整后重新预处理。
 
-词典从 `train.jsonl` 的标注抽取实体及类别频次。推理采用从左到右的最长匹配，命中后跳到实体末尾。同一个词存在多个类别时优先使用训练频次高的类别，频次相同则按配置顺序选择。
+词典从 `train.jsonl` 的标注抽取实体及类别频次。推理采用从左到右的最长匹配，命中后跳到实体末尾。同一个词存在多个类别时优先使用训练频次高的类别，频次相同则按配置顺序选择。默认 `dictionary.min_length = 2`，可以减少常用单字的误检，也会漏掉单字实体。词表统计和已登录判定保留全部训练实体。
+
+复核最短匹配长度时，先运行 `python -m ner evaluate --split validation --methods dictionary`。然后复制一份配置，将其中的 `min_length` 改成 1，将 `paths.results` 改成 `"artifacts/results_min1"`，用 `python -m ner --config config.min1.toml evaluate --split validation --methods dictionary` 复现原始规则。默认规则根据验证集 F1 选择。比较时读取各自输出目录中的 `validation/dictionary/metrics.csv`。
 
 ## 3. BERT 训练、迁移与 CPU 推理
 
@@ -72,6 +82,10 @@ python -m ner predict --method llm --text "李华从上海前往北京大学。"
 ```
 
 客户端验证类别、下标和原文切片，并去重。连接错误、限流、服务端错误和整体响应解析失败走有限重试。成功结果写入 SQLite。相同端点、模型、生成参数、提示词和文本会命中缓存，评估中断后重跑同一命令可继续使用已保存的结果。
+
+长文本每 96 个字符分段，两侧各带最多 12 个字符的上下文。每段只保留起点属于本段的实体，并将下标恢复到原文坐标。分段可独立命中缓存，实际请求次数包含重试。跨段且超出上下文的长实体仍可能出现边界误差。
+
+默认种子 42 的 200 条测试子集包含 `test-000512`。该样本有 2,427 个字符，包含 643 个实体，占子集 921 个实体的约 70%。按实体微平均时，这条样本影响很大。报告中应同时列出词典与 BERT 的完整测试集结果，并注明子集与全量的类别分布差异。
 
 ## 5. 实验与界面
 

@@ -21,16 +21,22 @@ def run_experiment(config: dict, methods: list[str], split: str) -> None:
 
     paths = config["paths"]
     processed = paths["processed"]
-    test = read_jsonl(processed / "test.jsonl")
+    source = "validation" if split == "validation" else "test"
+    test = read_jsonl(processed / f"{source}.jsonl")
     manifest = read_json(processed / "manifest.json")
-    for name in ("train", "test"):
+    if "bert" in methods:
+        settings = read_json(paths["bert_model"] / "ner_settings.json")
+        for name, digest in settings.get("split_sha256", {}).items():
+            if manifest["split_sha256"][name] != digest:
+                raise ValueError(f"BERT 权重对应的 {name} 划分与本机不一致，请核对数据清单")
+    for name in ("train", source):
         if sha256(processed / f"{name}.jsonl") != manifest["split_sha256"][name]:
             raise ValueError(f"{name}.jsonl 与数据切分清单不一致，请重新预处理")
     if split == "subset":
         by_id = {row["id"]: row for row in test}
         test = [by_id[row_id] for row_id in manifest["test_subset_ids"]]
     if not test:
-        raise ValueError("测试样本为空")
+        raise ValueError("评价样本为空")
     ids = [row["id"] for row in test]
     comparison_id = hash_bytes(json.dumps({
         "ids": ids, "split_sha256": manifest["split_sha256"],
@@ -65,6 +71,8 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
             "id": row["id"], "text": text, "gold": [asdict(entity) for entity in gold],
             "prediction": [asdict(entity) for entity in predicted],
             "seconds": elapsed, "cache_hit": hit,
+            "api_requests": getattr(model, "last_requests", 0),
+            "cached_chunks": getattr(model, "last_cached_chunks", 0),
         })
         examples.append((text, gold, predicted))
         errors.extend({"id": row["id"], "text": text, **error} for error in analyze_errors(gold, predicted))
@@ -78,11 +86,14 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
         gpu = torch.cuda.get_device_name(model.device)
     metadata = {
         "method": method, "comparison_id": comparison_id,
+        "dictionary_settings": config["dictionary"] if method == "dictionary" else None,
         "sample_ids": [row["id"] for row in rows],
         "device": device, "cpu": cpu, "gpu": gpu, "platform": platform.platform(),
         "remote_model": config["llm"]["model"] if method == "llm" else None,
         "network_notes": config["experiment"]["network_notes"] if method == "llm" else None,
         "examples": len(rows), "cache_hits": len(times) - len(uncached),
+        "api_requests": sum(row["api_requests"] for row in predictions),
+        "cached_chunks": sum(row["cached_chunks"] for row in predictions),
         "load_seconds": load_seconds, "wall_inference_seconds": sum(times),
         "mean_uncached_ms": 1000 * mean(uncached) if uncached else None,
         "median_uncached_ms": 1000 * median(uncached) if uncached else None,
