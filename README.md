@@ -1,0 +1,107 @@
+# 中文命名实体识别课程设计
+
+在 MSRA 中文 NER 数据上对比词典最长匹配、BERT Token Classification 和 LLM Zero-shot。三种方法输出 `text`、`label`、`start` 和 `end`。类别为 PER（人名）、LOC（地名）和 ORG（机构名）。字符位置按 Python 字符串的 Unicode 码点计数，从 0 开始，使用左闭右开区间。
+
+## 1. Windows 环境
+
+在仓库根目录执行。Python 版本由 Conda 管理，共用依赖版本在 `requirements.txt`。Windows 中如果 `conda activate` 提示 shell 尚未初始化，可以在 Anaconda Prompt 或执行过 `conda init powershell` 后重开的 PowerShell 中运行。
+
+```powershell
+conda env create -f environment.yml
+conda activate chinese-ner
+```
+
+本机安装 CPU 构建。
+
+```powershell
+python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements.txt
+python -m pip check
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+远程 Windows GPU 服务器在创建并激活 Conda 环境后，使用与 GPU 及 NVIDIA 驱动兼容的 PyTorch 构建。下面的 CUDA 12.6 命令对应此项目固定的 PyTorch 版本。先通过 `nvidia-smi` 检查服务器，再选择对应的官方 wheel 索引。训练时建议在服务器的配置副本中将 `train_device` 设为 `"cuda"`，这样 CUDA 不可用时会立即报错。 [PyTorch 安装版本说明](https://pytorch.org/get-started/previous-versions/)
+
+```powershell
+nvidia-smi
+python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install -r requirements.txt
+python -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
+```
+
+如果本机已配好仓库内的 Conda 前缀，可以用 `conda activate .\.conda`。有替代配置时，在子命令之前传入 `--config 路径`。配置中的相对数据和产物路径始终以仓库根目录为基准。
+
+## 2. 数据准备与词典
+
+```powershell
+python -m ner download
+python -m ner prepare
+python -m ner build-dictionary
+python -m ner predict --method dictionary --text "李华在北京大学参加报告会。"
+python -m unittest discover -s tests -v
+```
+
+默认使用 Hugging Face `levow/msra_ner` 加载器引用的 SIGHAN 2006 MSRA BIO 镜像。项目校验发布在该数据卡元数据中的 SHA-256，保留镜像指定的完整测试文件及其顺序。此镜像有 45,000 条非空训练句和 3,442 条非空测试句。不同公开预处理版本的句数可能不同，课程报告应标明使用的镜像及文件校验值。训练文件中缺失的标签按照该加载器的做法填 `O`。测试文件按严格 BIO 读取。默认预处理在训练来源中按完全相同的文本分组，先排除与测试文本完全重复的训练样本，再将约 10% 的唯一文本分到验证集。测试标签不参与切分、词典提取或训练。 [SIGHAN 2006 论文](https://aclanthology.org/W06-0115/) · [镜像加载器](https://huggingface.co/datasets/levow/msra_ner/blob/main/msra_ner.py) · [源文件和校验值](https://huggingface.co/datasets/levow/msra_ner/blob/refs%2Fpr%2F1/dataset_infos.json)
+
+`data/processed` 生成 `train.jsonl`、`validation.jsonl`、`test.jsonl`、`statistics.json` 和 `manifest.json`。JSONL 每行有稳定的样本 ID、原文和逐字符 BIO 标签。清单包含种子、文件校验值和不放回抽取的测试子集 ID。默认子集 200 条，可在配置调整后重新预处理。
+
+词典从 `train.jsonl` 的标注抽取实体及类别频次。推理采用从左到右的最长匹配，命中后跳到实体末尾。同一个词存在多个类别时优先使用训练频次高的类别，频次相同则按配置顺序选择。
+
+## 3. BERT 训练、迁移与 CPU 推理
+
+将代码上传到自己的 GitHub 仓库。远程机器拉取相同提交后，把本机的 `data/processed/train.jsonl` 和 `validation.jsonl` 放到远程相同相对路径，按第 1 节配置 GPU 环境。然后在远程手动执行：
+
+```powershell
+python -m ner train-bert
+```
+
+训练使用 Hugging Face 的 `google-bert/bert-base-chinese` 和线性分类头。每个原始字符对应一个模型位置，超出单个窗口的文本按字符切窗，重叠上下文只参与编码。交叉熵忽略特殊位置、补齐位置和仅作上下文的字符。验证与推理都先拼回整句 BIO，再计算实体指标。混合精度在 CUDA 上启用，梯度累积和批大小均可配置。每轮训练后只以验证集实体级 F1 选择最佳模型。固定随机种子并记录环境，同一配置在不同硬件上可能出现数值差异。 [bert-base-chinese 模型卡](https://huggingface.co/google-bert/bert-base-chinese)
+
+训练结束后，用 SCP 或 SFTP 将整个 `artifacts/bert/` 复制回本机仓库的相同路径。目录包含最佳模型权重、Tokenizer、模型配置、标签映射、训练日志、数据版本及训练曲线。CPU 推理由本地目录直接加载。若要保留多次训练，给各次运行指定独立的 `bert_model` 和 `bert_history` 路径。
+
+```powershell
+python -m ner predict --method bert --text "李华在北京大学参加报告会。"
+```
+
+## 4. LLM 推理
+
+在本机把 `.env.example` 复制为 `.env`，填写 `NER_API_KEY`，或设置同名环境变量。在 `config.toml` 的 `[llm]` 中填写 API 基地址（包含服务要求的版本路径，例如 `/v1`）和模型名称。提供方支持 JSON 模式时，可启用 `json_mode`。先用单条文本确认模型返回格式：
+
+```powershell
+python -m ner predict --method llm --text "李华从上海前往北京大学。"
+```
+
+客户端验证类别、下标和原文切片，并去重。连接错误、限流、服务端错误和整体响应解析失败走有限重试。成功结果写入 SQLite。相同端点、模型、生成参数、提示词和文本会命中缓存，评估中断后重跑同一命令可继续使用已保存的结果。
+
+## 5. 实验与界面
+
+```powershell
+# 本机词典基线
+python -m ner evaluate --split full --methods dictionary
+python -m ner evaluate --split subset --methods dictionary
+
+# 权重传回本机后，评价完整测试集
+python -m ner evaluate --split full --methods dictionary bert
+
+# 配置好 API 后，手动执行同一固定子集的三方法对照
+python -m ner evaluate --split subset --methods dictionary bert llm
+python -m streamlit run app.py
+```
+
+评价要求实体的起点、终点与类别完全匹配。整体指标按实体累计 TP、FP、FN 后做微平均。已登录实体定义为训练集中出现过的「原文字符串、类别」组合，预测和金标分别按同一词汇表分组。错误分析优先配对边界相同但类别错误的实体，其次匹配同类别中位置重叠的实体，余项归为漏检和误检。不同错误类型的配对只用于案例分析。
+
+`artifacts/results/full` 与 `artifacts/results/subset` 各自保存每个方法的预测、错误案例、CSV 指标、JSON 摘要和比较图。图表只合并数据清单和样本 ID 一致的结果。词典与 BERT 的测速为本机单文本调用，包含编码及解码，模型加载时间单列。LLM 的未缓存耗时包含网络往返、服务推理和重试，缓存命中单独记数。运行前可在 `[experiment].network_notes` 记录本机网络连接条件。
+
+Streamlit 支持选择一个或多个方法，逐列展示实体高亮及位置表，并读取已保存的对比结果和训练曲线。勾选 LLM 后点「开始识别」会请求所配置的服务，已有缓存时直接读取。
+
+## 代码入口
+
+| 路径 | 内容 |
+| --- | --- |
+| `ner/data.py` | 下载、划分、BIO 解析和统计 |
+| `ner/entities.py`、`ner/evaluation.py` | 实体格式、位置校验、评价和误差配对 |
+| `ner/dictionary.py` | 词典抽取与最长匹配 |
+| `ner/bert.py`、`ner/train.py` | BERT 字符对齐、推理和训练 |
+| `ner/llm.py` | 提示词、响应校验、重试和缓存 |
+| `ner/experiment.py`、`ner/plots.py` | 对照实验、性能记录和图表 |
+| `app.py` | Streamlit 界面 |

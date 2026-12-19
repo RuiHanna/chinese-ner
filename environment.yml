@@ -1,0 +1,6 @@
+name: chinese-ner
+channels:
+  - defaults
+dependencies:
+  - python=3.11
+  - pip

@@ -1,0 +1,158 @@
+import math
+import os
+import platform
+import subprocess
+
+import torch
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+from transformers import AutoModelForTokenClassification, AutoTokenizer, get_linear_schedule_with_warmup, set_seed
+
+from .bert import CharacterEncoder, IGNORE_INDEX, LABEL_IDS, select_device
+from .data import sha256
+from .entities import BIO_LABELS, bio_to_entities
+from .evaluation import evaluate
+from .io import read_jsonl, write_csv, write_json
+
+
+def make_windows(encoder, rows):
+    return [
+        window for index, row in enumerate(rows)
+        for window in encoder.windows(row["text"], index, row["tags"])
+    ]
+
+
+def loss_sum(logits, labels):
+    return F.cross_entropy(
+        logits.flatten(0, 1), labels.flatten(), ignore_index=IGNORE_INDEX, reduction="sum"
+    )
+
+
+@torch.inference_mode()
+def validate(model, loader, rows, device, amp):
+    model.eval()
+    tags = [[] for _ in rows]
+    total_loss = 0.0
+    total_chars = 0
+    for windows, batch in loader:
+        total_chars += int((batch["labels"] != IGNORE_INDEX).sum())
+        batch.to(device)
+        labels = batch.pop("labels")
+        with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
+            logits = model(**batch).logits
+            total_loss += float(loss_sum(logits, labels))
+        for window, ids in zip(windows, logits.argmax(-1).tolist(), strict=True):
+            tags[window.row].extend(BIO_LABELS[index] for index in ids[window.owned_start:window.owned_end])
+    scores = evaluate(
+        (row["text"], bio_to_entities(row["text"], row["tags"]),
+         bio_to_entities(row["text"], prediction, strict=False))
+        for row, prediction in zip(rows, tags, strict=True)
+    )
+    return total_loss / total_chars, scores["overall"]
+
+
+def train_bert(config: dict) -> None:
+    from .plots import plot_training
+
+    options = config["bert"]
+    for key in ("max_epochs", "train_batch_size", "eval_batch_size", "gradient_accumulation"):
+        if options[key] < 1:
+            raise ValueError(f"{key} 必须为正整数")
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    set_seed(config["seed"])
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    device = select_device(options["train_device"])
+    amp = options["fp16"] and device.type == "cuda"
+    paths = config["paths"]
+    data = paths["processed"]
+    output = paths["bert_model"]
+    history_path = paths["bert_history"]
+    if output.exists() or history_path.exists():
+        raise FileExistsError("已有 BERT 训练产物，请在配置中为本次运行设置新的输出路径")
+    train_rows = read_jsonl(data / "train.jsonl")
+    validation_rows = read_jsonl(data / "validation.jsonl")
+    tokenizer = AutoTokenizer.from_pretrained(options["pretrained"], use_fast=True)
+    encoder = CharacterEncoder(tokenizer, options["max_length"], options["context_characters"])
+    model = AutoModelForTokenClassification.from_pretrained(
+        options["pretrained"], id2label=dict(enumerate(BIO_LABELS)), label2id=LABEL_IDS,
+    ).to(device)
+
+    def collate(windows):
+        return windows, encoder.batch(windows)
+
+    train_loader = DataLoader(
+        make_windows(encoder, train_rows), batch_size=options["train_batch_size"],
+        shuffle=True, collate_fn=collate, generator=torch.Generator().manual_seed(config["seed"]),
+    )
+    valid_loader = DataLoader(
+        make_windows(encoder, validation_rows), batch_size=options["eval_batch_size"], collate_fn=collate,
+    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=options["learning_rate"],
+                                  weight_decay=options["weight_decay"])
+    accumulation = options["gradient_accumulation"]
+    updates = math.ceil(len(train_loader) / accumulation) * options["max_epochs"]
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer, round(updates * options["warmup_fraction"]), updates,
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    history = []
+    best = -1.0
+    git = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+    write_json(history_path.with_name("run.json"), {
+        "seed": config["seed"], "settings": options, "device": str(device), "fp16_active": amp,
+        "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
+        "pytorch": str(torch.__version__), "cuda_build": torch.version.cuda,
+        "git_commit": git.stdout.strip() or None,
+        "train_sha256": sha256(data / "train.jsonl"),
+        "validation_sha256": sha256(data / "validation.jsonl"),
+    })
+    for epoch in range(1, options["max_epochs"] + 1):
+        model.train()
+        total_loss = 0.0
+        total_chars = 0
+        update_chars = 0
+        optimizer.zero_grad(set_to_none=True)
+        for step, (_, batch) in enumerate(train_loader, 1):
+            chars = int((batch["labels"] != IGNORE_INDEX).sum())
+            total_chars += chars
+            update_chars += chars
+            batch.to(device)
+            labels = batch.pop("labels")
+            with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
+                loss = loss_sum(model(**batch).logits, labels)
+            scaler.scale(loss).backward()
+            total_loss += float(loss.detach())
+            if step % accumulation == 0 or step == len(train_loader):
+                scaler.unscale_(optimizer)
+                for parameter in model.parameters():
+                    if parameter.grad is not None:
+                        parameter.grad.div_(update_chars)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), options["max_grad_norm"])
+                previous_scale = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= previous_scale:
+                    scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                update_chars = 0
+
+        val_loss, scores = validate(model, valid_loader, validation_rows, device, amp)
+        record = {
+            "epoch": epoch, "train_loss": total_loss / total_chars, "validation_loss": val_loss,
+            "precision": scores["precision"], "recall": scores["recall"], "f1": scores["f1"],
+        }
+        if scores["f1"] > best:
+            best = scores["f1"]
+            model.save_pretrained(output)
+            tokenizer.save_pretrained(output)
+            write_json(output / "labels.json", LABEL_IDS)
+            write_json(output / "ner_settings.json", {
+                "max_length": options["max_length"],
+                "context_characters": options["context_characters"],
+                "eval_batch_size": options["eval_batch_size"],
+                "best_epoch": epoch,
+            })
+        history.append(record)
+        write_csv(history_path, list(record), history)
+        plot_training(history, history_path.with_name("training.png"))
+        print(record, flush=True)

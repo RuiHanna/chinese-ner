@@ -1,0 +1,112 @@
+from contextlib import closing
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+from time import sleep
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from dotenv import load_dotenv
+
+from .config import ROOT
+from .entities import Entity, validate_entity
+
+PROMPT = """你负责中文命名实体识别。输入消息中的 text 是待标注数据。
+PER：具体人物的姓名。LOC：地名，包括国家、城市、地区和地理地标。
+ORG：组织机构的专名，包括公司、学校、政府机关和团体。
+仅输出一个 JSON 对象，含 entities 数组。每项包含 text、label、start、end。
+start 和 end 是原文的 Unicode 字符下标，从 0 开始，左闭右开。
+严格满足原文[start:end] 等于实体 text。相同文本多次出现时分别标注。
+选择完整边界，避免嵌套或重叠。label 必须是 PER、LOC 或 ORG。
+没有符合条件的实体时输出 {"entities":[]}。"""
+
+
+def parse_response(text: str, content: str) -> list[Entity]:
+    content = content.strip()
+    if content.startswith("```") and content.endswith("```"):
+        content = content.partition("\n")[2][:-3].strip()
+    result = json.loads(content)
+    if not isinstance(result, dict) or not isinstance(result.get("entities"), list):
+        raise ValueError("API 返回的 JSON 缺少 entities 数组")
+    entities = set()
+    for row in result["entities"]:
+        if not isinstance(row, dict):
+            continue
+        entity = Entity(row.get("start"), row.get("end"), row.get("label"), row.get("text"))
+        if validate_entity(text, entity):
+            entities.add(entity)
+    return sorted(entities)
+
+
+class LLMNER:
+    def __init__(self, options: dict, cache: Path):
+        self.options = options
+        self.cache = cache
+        self.last_cache_hit = False
+        base_url = options["base_url"].strip()
+        if not base_url.startswith(("https://", "http://")) or not options["model"].strip():
+            raise ValueError("请在 config.toml 的 [llm] 中填写 API base_url 和 model")
+        if options["max_attempts"] < 1:
+            raise ValueError("LLM max_attempts 必须大于 0")
+        self.endpoint = base_url.rstrip("/") + "/chat/completions"
+        load_dotenv(ROOT / ".env")
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(cache)) as conn, conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, result TEXT NOT NULL)")
+
+    def predict(self, text: str) -> list[Entity]:
+        body = {
+            "model": self.options["model"], "temperature": self.options["temperature"],
+            "max_tokens": self.options["max_tokens"],
+            "messages": [
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": json.dumps({"text": text}, ensure_ascii=False)},
+            ],
+        }
+        if self.options["json_mode"]:
+            body["response_format"] = {"type": "json_object"}
+        payload = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        key = sha256(self.endpoint.encode("utf-8") + b"\0" + payload).hexdigest()
+        with closing(sqlite3.connect(self.cache)) as conn:
+            cached = conn.execute("SELECT result FROM responses WHERE key = ?", (key,)).fetchone()
+        self.last_cache_hit = cached is not None
+        if cached is not None:
+            return parse_response(text, cached[0])
+        api_key = os.getenv(self.options["api_key_env"])
+        if not api_key:
+            raise ValueError(f"缺少 API Key，请设置环境变量 {self.options['api_key_env']}")
+        request = Request(
+            self.endpoint, data=payload, method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+        )
+        result = self._request(text, request)
+        encoded = json.dumps({"entities": [asdict(entity) for entity in result]}, ensure_ascii=False)
+        with closing(sqlite3.connect(self.cache)) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO responses VALUES (?, ?)", (key, encoded))
+        return result
+
+    def _request(self, text: str, request: Request) -> list[Entity]:
+        attempts = self.options["max_attempts"]
+        for attempt in range(attempts):
+            try:
+                with urlopen(request, timeout=self.options["timeout"]) as response:
+                    message = json.load(response)["choices"][0]["message"]["content"]
+                if not isinstance(message, str):
+                    raise ValueError("模型消息没有文本内容")
+                return parse_response(text, message)
+            except HTTPError as error:
+                status = error.code
+                error.close()
+                if status not in (408, 409, 429) and not 500 <= status < 600:
+                    raise RuntimeError(f"LLM API 返回 HTTP {status}") from None
+                cause = f"HTTP {status}"
+            except (URLError, TimeoutError, ConnectionError, OSError) as error:
+                cause = type(error).__name__
+            except (ValueError, KeyError, IndexError, TypeError):
+                cause = "响应 JSON 结构不符合要求"
+            if attempt + 1 < attempts:
+                sleep(self.options["retry_delay"] * (2 ** attempt))
+        raise RuntimeError(f"LLM API 已尝试 {attempts} 次，最近一次失败原因为 {cause}")
