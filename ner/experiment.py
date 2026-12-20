@@ -97,7 +97,7 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
         "cached_chunks": sum(row["cached_chunks"] for row in predictions),
         "llm_validation": {
             key: sum(row["llm_validation"][key] for row in predictions)
-            for key in ("invalid", "duplicate", "overlap")
+            for key in ("repaired", "invalid", "duplicate", "overlap")
         } if method == "llm" else None,
         "load_seconds": load_seconds, "wall_inference_seconds": sum(times),
         "mean_uncached_ms": 1000 * mean(uncached) if uncached else None,

@@ -186,7 +186,7 @@ def result_panel(method, text, result):
         if result["audit"] is not None:
             audit = result["audit"]
             source = "本地缓存" if result["cache_hit"] else "API 响应"
-            st.caption(f"{source} · 已过滤 {audit['invalid']} 项格式或位置错误、"
+            st.caption(f"{source} · 已纠正 {audit['repaired']} 项位置 · 已过滤 {audit['invalid']} 项格式或位置错误、"
                        f"{audit['duplicate']} 项重复、{audit['overlap']} 项重叠")
         details, export = st.columns([3, 1.8], vertical_alignment="center")
         payload = json.dumps({"entities": [asdict(e) for e in entities]}, indent=2, ensure_ascii=False)
@@ -281,7 +281,8 @@ def metrics_page(config, directory, results):
         st.caption("按实体微平均，要求起点、终点和类别完全匹配。耗时排除缓存命中，API 耗时包含网络往返。")
         if "llm" in results and results["llm"].get("llm_validation"):
             audit = results["llm"]["llm_validation"]
-            st.caption(f"LLM 校验 · 无效 {audit['invalid']} 项 · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
+            st.caption(f"LLM 校验 · 已纠正位置 {audit.get('repaired', 0)} 项 · 无效 {audit['invalid']} 项"
+                       f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
     left, right = st.columns(2, gap="medium")
     for column, title, groups in [
         (left, "各类别 F1", LABELS),

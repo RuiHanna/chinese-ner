@@ -1,5 +1,4 @@
 from contextlib import closing
-from dataclasses import asdict
 from hashlib import sha256
 import json
 import os
@@ -12,7 +11,7 @@ from urllib.request import Request, urlopen
 from dotenv import dotenv_values
 
 from .config import ROOT
-from .entities import Entity, validate_entity
+from .entities import ENTITY_TYPES, Entity, validate_entity
 
 PROMPT = """你负责中文命名实体识别。输入消息中的 text 是待标注数据。
 PER：具体人物的姓名。LOC：地名，包括国家、城市、地区和地理地标。
@@ -37,7 +36,22 @@ def non_overlapping(entities: list[Entity]) -> list[Entity]:
     return accepted
 
 
-def parse_response(text: str, content: str, audit: dict | None = None) -> list[Entity]:
+def repair_offsets(entity: Entity, text: str, source: str, offset: int) -> Entity | None:
+    if (entity.label not in ENTITY_TYPES or not isinstance(entity.text, str) or not entity.text.strip()
+            or type(entity.start) is not int or type(entity.end) is not int):
+        return None
+    start = source.find(entity.text)
+    if start < 0 or source.find(entity.text, start + 1) != -1:
+        return None
+    local_start = start - offset
+    corrected = Entity(local_start, local_start + len(entity.text), entity.label, entity.text)
+    return corrected if validate_entity(text, corrected) else None
+
+
+def parse_response(
+    text: str, content: str, audit: dict | None = None, *,
+    source: str | None = None, offset: int = 0,
+) -> list[Entity]:
     content = content.strip()
     if content.startswith("```") and content.endswith("```"):
         content = content.partition("\n")[2][:-3].strip()
@@ -45,15 +59,21 @@ def parse_response(text: str, content: str, audit: dict | None = None) -> list[E
     if not isinstance(result, dict) or not isinstance(result.get("entities"), list):
         raise ValueError("API 返回的 JSON 缺少 entities 数组")
     entities = []
+    repaired = 0
+    source = text if source is None else source
     for row in result["entities"]:
         if not isinstance(row, dict):
             continue
         entity = Entity(row.get("start"), row.get("end"), row.get("label"), row.get("text"))
-        if validate_entity(text, entity):
-            entities.append(entity)
+        if not validate_entity(text, entity):
+            entity = repair_offsets(entity, text, source, offset)
+            if entity is None:
+                continue
+            repaired += 1
+        entities.append(entity)
     valid = non_overlapping(entities)
     if audit is not None:
-        audit.update(invalid=len(result["entities"]) - len(entities),
+        audit.update(repaired=repaired, invalid=len(result["entities"]) - len(entities),
                      duplicate=len(entities) - len(set(entities)),
                      overlap=len(set(entities)) - len(valid))
     return valid
@@ -81,7 +101,7 @@ class LLMNER:
     def predict(self, text: str) -> list[Entity]:
         self.last_requests = 0
         self.last_cached_chunks = 0
-        self.audit = {"invalid": 0, "duplicate": 0, "overlap": 0}
+        self.audit = {"repaired": 0, "invalid": 0, "duplicate": 0, "overlap": 0}
         size = self.options["chunk_characters"]
         context = self.options["context_characters"]
         entities = set()
@@ -89,7 +109,7 @@ class LLMNER:
             end = min(start + size, len(text))
             offset = max(0, start - context)
             chunk = text[offset:end + context]
-            for entity in self._predict_chunk(chunk):
+            for entity in self._predict_chunk(chunk, source=text, offset=offset):
                 # Assign each mention to the segment containing its first character.
                 absolute = offset + entity.start
                 if start <= absolute < end:
@@ -99,7 +119,7 @@ class LLMNER:
         self.audit["overlap"] += len(entities) - len(valid)
         return valid
 
-    def _predict_chunk(self, text: str) -> list[Entity]:
+    def _predict_chunk(self, text: str, *, source: str, offset: int) -> list[Entity]:
         body = {
             "model": self.options["model"], "temperature": self.options["temperature"],
             "max_tokens": self.options["max_tokens"],
@@ -116,29 +136,40 @@ class LLMNER:
         key = sha256(self.endpoint.encode("utf-8") + b"\0" + payload).hexdigest()
         with closing(sqlite3.connect(self.cache)) as conn:
             cached = conn.execute("SELECT result FROM responses WHERE key = ?", (key,)).fetchone()
-        if cached is not None:
-            self.last_cached_chunks += 1
-            entry = json.loads(cached[0])
-            for name, count in entry.get("audit", {}).items():
-                self.audit[name] += count
-            return parse_response(text, cached[0])
-        token = api_key(self.options)
-        if not token:
-            raise ValueError(f"缺少 API Key，请设置环境变量 {self.options['api_key_env']}")
-        request = Request(
-            self.endpoint, data=payload, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-        )
         audit = {}
-        result = self._request(text, request, audit)
+        if cached is not None:
+            entry = json.loads(cached[0])
+            cached_content = entry.get("response")
+            if cached_content is not None:
+                result = parse_response(text, cached_content, audit, source=source, offset=offset)
+            elif not entry.get("audit", {}).get("invalid", 0):
+                result = parse_response(text, cached[0], source=source, offset=offset)
+                audit = entry.get("audit", {})
+            else:
+                # Legacy entries discarded invalid rows before writing the cache.
+                cached = None
+        if cached is None:
+            token = api_key(self.options)
+            if not token:
+                raise ValueError(f"缺少 API Key，请设置环境变量 {self.options['api_key_env']}")
+            request = Request(
+                self.endpoint, data=payload, method="POST",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            )
+            message, result = self._request(text, request, audit, source=source, offset=offset)
+            encoded = json.dumps({"response": message}, ensure_ascii=False)
+            with closing(sqlite3.connect(self.cache)) as conn, conn:
+                conn.execute("INSERT INTO responses VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET result=excluded.result",
+                             (key, encoded))
+        else:
+            self.last_cached_chunks += 1
         for name, count in audit.items():
             self.audit[name] += count
-        encoded = json.dumps({"entities": [asdict(entity) for entity in result], "audit": audit}, ensure_ascii=False)
-        with closing(sqlite3.connect(self.cache)) as conn, conn:
-            conn.execute("INSERT OR IGNORE INTO responses VALUES (?, ?)", (key, encoded))
         return result
 
-    def _request(self, text: str, request: Request, audit: dict) -> list[Entity]:
+    def _request(
+        self, text: str, request: Request, audit: dict, *, source: str, offset: int,
+    ) -> tuple[str, list[Entity]]:
         attempts = self.options["max_attempts"]
         for attempt in range(attempts):
             try:
@@ -147,7 +178,7 @@ class LLMNER:
                     message = json.load(response)["choices"][0]["message"]["content"]
                 if not isinstance(message, str):
                     raise ValueError("模型消息没有文本内容")
-                return parse_response(text, message, audit)
+                return message, parse_response(text, message, audit, source=source, offset=offset)
             except HTTPError as error:
                 status = error.code
                 error.close()
