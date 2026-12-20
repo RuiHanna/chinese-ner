@@ -13,7 +13,7 @@ from .config import ROOT
 from .data import sha256
 from .entities import BIO_LABELS, bio_to_entities
 from .evaluation import evaluate
-from .io import read_jsonl, write_csv, write_json
+from .io import read_json, read_jsonl, write_csv, write_json
 
 
 def make_windows(encoder, rows):
@@ -70,8 +70,22 @@ def train_bert(config: dict) -> None:
     history_path = paths["bert_history"]
     if output.exists() or history_path.exists():
         raise FileExistsError("已有 BERT 训练产物，请在配置中为本次运行设置新的输出路径")
-    train_rows = read_jsonl(data / "train.jsonl")
-    validation_rows = read_jsonl(data / "validation.jsonl")
+    files = {name: data / f"{name}.jsonl" for name in ("train", "validation")}
+    for path in files.values():
+        if not path.is_file():
+            raise FileNotFoundError(f"缺少 {path}，请复制预处理数据或运行 prepare")
+    split_hashes = {name: sha256(path) for name, path in files.items()}
+    manifest = data / "manifest.json"
+    if manifest.is_file() and any(
+        read_hash != split_hashes[name]
+        for name, read_hash in read_json(manifest)["split_sha256"].items()
+        if name in split_hashes
+    ):
+        raise ValueError("训练或验证数据与 manifest.json 不一致，请重新复制数据")
+    train_rows = read_jsonl(files["train"])
+    validation_rows = read_jsonl(files["validation"])
+    if not train_rows or not validation_rows:
+        raise ValueError("训练集和验证集须包含数据")
     tokenizer = AutoTokenizer.from_pretrained(options["pretrained"], use_fast=True)
     encoder = CharacterEncoder(tokenizer, options["max_length"], options["context_characters"])
     model = AutoModelForTokenClassification.from_pretrained(
@@ -103,7 +117,6 @@ def train_bert(config: dict) -> None:
         commit = git.stdout.strip() or None
     except FileNotFoundError:
         commit = None
-    split_hashes = {name: sha256(data / f"{name}.jsonl") for name in ("train", "validation")}
     write_json(history_path.with_name("run.json"), {
         "seed": config["seed"], "settings": options, "device": str(device), "fp16_active": amp,
         "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),

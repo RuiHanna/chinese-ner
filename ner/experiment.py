@@ -73,6 +73,7 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
             "seconds": elapsed, "cache_hit": hit,
             "api_requests": getattr(model, "last_requests", 0),
             "cached_chunks": getattr(model, "last_cached_chunks", 0),
+            "llm_validation": getattr(model, "audit", None),
         })
         examples.append((text, gold, predicted))
         errors.extend({"id": row["id"], "text": text, **error} for error in analyze_errors(gold, predicted))
@@ -94,6 +95,10 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
         "examples": len(rows), "cache_hits": len(times) - len(uncached),
         "api_requests": sum(row["api_requests"] for row in predictions),
         "cached_chunks": sum(row["cached_chunks"] for row in predictions),
+        "llm_validation": {
+            key: sum(row["llm_validation"][key] for row in predictions)
+            for key in ("invalid", "duplicate", "overlap")
+        } if method == "llm" else None,
         "load_seconds": load_seconds, "wall_inference_seconds": sum(times),
         "mean_uncached_ms": 1000 * mean(uncached) if uncached else None,
         "median_uncached_ms": 1000 * median(uncached) if uncached else None,

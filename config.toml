@@ -47,8 +47,8 @@ train_device = "auto"
 inference_device = "cpu"
 
 [llm]
-base_url = ""
-model = ""
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
 temperature = 0.0
 max_tokens = 2048
 chunk_characters = 96
@@ -57,7 +57,8 @@ timeout = 60
 max_attempts = 3
 retry_delay = 2
 api_key_env = "NER_API_KEY"
-json_mode = false
+json_mode = true
+thinking = false
 
 [experiment]
 network_notes = ""

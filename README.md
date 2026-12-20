@@ -59,15 +59,35 @@ python -m unittest discover -s tests -v
 
 ## 3. BERT 训练、迁移与 CPU 推理
 
-将代码上传到自己的 GitHub 仓库。远程机器拉取相同提交后，把本机的 `data/processed/train.jsonl` 和 `validation.jsonl` 放到远程相同相对路径，按第 1 节配置 GPU 环境。然后在远程手动执行：
+在 Windows GPU 服务器拉取相同 Git 提交，在仓库根目录执行下面的命令。根据 `nvidia-smi` 显示的驱动兼容性和 GPU 型号，选择 PyTorch 2.7.1 对应的 `cu118`、`cu126` 或 `cu128`。脚本默认使用专用 Conda 环境 `chinese-ner-gpu`，会安装指定的 CUDA 构建、检查依赖并实测 GPU 运算。 [PyTorch 安装版本说明](https://pytorch.org/get-started/previous-versions/#v271)
 
 ```powershell
-python -m ner train-bert
+nvidia-smi
+.\scripts\remote-bert.ps1 -Action Setup -CudaWheel cu126
+.\scripts\remote-bert.ps1 -Action Check
+```
+
+把本机生成的 `data/processed/train.jsonl`、`validation.jsonl` 和 `manifest.json` 放到远程相同路径，然后启动训练。数据与权重目录已被 Git 忽略，可以用 WinSCP 或 SCP 传输。
+
+```powershell
+.\scripts\remote-bert.ps1 -Action Train
+```
+
+服务器能直接下载 MSRA 时，也可以用同一份配置当场准备数据。脚本强制 CUDA 训练，缺少 GPU 时停止并报错。
+
+```powershell
+.\scripts\remote-bert.ps1 -Action Train -PrepareData
+```
+
+首次训练会拉取 Hugging Face 预训练权重和分词器。远程机器无法访问 Hugging Face 时，拷贝完整的预训练模型目录，并将服务器配置副本中的 `[bert].pretrained` 改成服务器本地目录。自定义配置通过 `-Config config.remote.toml` 传给脚本。在只能执行命令而无法运行 PowerShell 脚本的环境中，可在 Conda 环境中执行同一训练入口：
+
+```powershell
+conda run --no-capture-output -n chinese-ner-gpu python -m ner train-bert --device cuda
 ```
 
 训练使用 Hugging Face 的 `google-bert/bert-base-chinese` 和线性分类头。每个原始字符对应一个模型位置，超出单个窗口的文本按字符切窗，重叠上下文只参与编码。交叉熵忽略特殊位置、补齐位置和仅作上下文的字符。验证与推理都先拼回整句 BIO，再计算实体指标。混合精度在 CUDA 上启用，梯度累积和批大小均可配置。每轮训练后只以验证集实体级 F1 选择最佳模型。固定随机种子并记录环境，同一配置在不同硬件上可能出现数值差异。 [bert-base-chinese 模型卡](https://huggingface.co/google-bert/bert-base-chinese)
 
-训练结束后，用 SCP 或 SFTP 将整个 `artifacts/bert/` 复制回本机仓库的相同路径。目录包含最佳模型权重、Tokenizer、模型配置、标签映射、训练日志、数据版本及训练曲线。CPU 推理由本地目录直接加载。若要保留多次训练，给各次运行指定独立的 `bert_model` 和 `bert_history` 路径。
+训练结束后，用 SCP 或 SFTP 将整个 `artifacts/bert/` 复制回本机仓库的相同路径，其中 `best/` 包含权重、Tokenizer、模型配置与标签映射，外层有 `history.csv`、`run.json`、`training.png`。CPU 推理由本地目录直接加载。若要保留多次训练，给各次运行指定独立的 `bert_model` 和 `bert_history` 路径。
 
 ```powershell
 python -m ner predict --method bert --text "李华在北京大学参加报告会。"
@@ -75,13 +95,19 @@ python -m ner predict --method bert --text "李华在北京大学参加报告会
 
 ## 4. LLM 推理
 
-在本机把 `.env.example` 复制为 `.env`，填写 `NER_API_KEY`，或设置同名环境变量。在 `config.toml` 的 `[llm]` 中填写 API 基地址（包含服务要求的版本路径，例如 `/v1`）和模型名称。提供方支持 JSON 模式时，可启用 `json_mode`。先用单条文本确认模型返回格式：
+项目已配置 DeepSeek 官方 OpenAI 兼容接口和 `deepseek-flash`，默认关闭思考模式并启用 JSON 输出。API 地址、模型、温度、分段大小都在 `config.toml` 的 `[llm]` 中。可在本机仓库根目录打开 `.env`，首次克隆时从 `.env.example` 复制一份。只需填写这一行，环境变量优先于文件。
+
+```dotenv
+NER_API_KEY=你的DeepSeek密钥
+```
+
+保存后，在页面右上角点击「模型配置 → 重新检查配置」。已配置表示本机检测到凭据。选中大语言模型并点击「开始识别」才会按需调用 API。批量评价前，可以先用单条文本确认接口与返回格式。 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)
 
 ```powershell
 python -m ner predict --method llm --text "李华从上海前往北京大学。"
 ```
 
-客户端验证类别、下标和原文切片，并去重。连接错误、限流、服务端错误和整体响应解析失败走有限重试。成功结果写入 SQLite。相同端点、模型、生成参数、提示词和文本会命中缓存，评估中断后重跑同一命令可继续使用已保存的结果。
+客户端校验 JSON 结构、类别、整数下标与原文切片，对有效实体去重。依照扁平 BIO 规范，按起点从左到右接受互不重叠的实体，同起点优先较长者。无效项、重复项及重叠项的过滤次数随预测保存，可在页面查看。连接错误、限流、服务端错误和整体响应解析失败走有限重试。成功结果写入 SQLite。相同端点、模型、生成参数、提示词和文本会命中缓存，评估中断后重跑同一命令可继续使用已保存的结果。
 
 长文本每 96 个字符分段，两侧各带最多 12 个字符的上下文。每段只保留起点属于本段的实体，并将下标恢复到原文坐标。分段可独立命中缓存，实际请求次数包含重试。跨段且超出上下文的长实体仍可能出现边界误差。
 
@@ -106,7 +132,7 @@ python -m streamlit run app.py
 
 `artifacts/results/full` 与 `artifacts/results/subset` 各自保存每个方法的预测、错误案例、CSV 指标、JSON 摘要和比较图。图表只合并数据清单和样本 ID 一致的结果。词典与 BERT 的测速为本机单文本调用，包含编码及解码，模型加载时间单列。LLM 的未缓存耗时包含网络往返、服务推理和重试，缓存命中单独记数。运行前可在 `[experiment].network_notes` 记录本机网络连接条件。
 
-Streamlit 支持选择一个或多个方法，逐列展示实体高亮及位置表，并读取已保存的对比结果和训练曲线。勾选 LLM 后点「开始识别」会请求所配置的服务，已有缓存时直接读取。
+「实体识别」默认使用本地词典处理示例，支持多选方法、高亮文本、位置表和 JSON 下载。「实验分析」可切换数据范围，展示整体指标、分类别 F1、已登录与未登录表现以及可用的训练曲线。「错误案例」按错误类型和关键词筛选，逐条对照标注与预测。页面中的每个实体均使用从零开始的左闭右开区间。
 
 ## 代码入口
 

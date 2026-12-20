@@ -17,7 +17,8 @@ def main() -> None:
     commands.add_parser("download", help="下载 MSRA BIO 文件并校验")
     commands.add_parser("prepare", help="生成统一 JSONL 数据与划分统计")
     commands.add_parser("build-dictionary", help="仅从训练集构建实体词典")
-    commands.add_parser("train-bert", help="训练 BERT，保存验证集 F1 最佳权重")
+    train = commands.add_parser("train-bert", help="训练 BERT，保存验证集 F1 最佳权重")
+    train.add_argument("--device", choices=("cpu", "cuda", "auto"), help="覆盖配置中的训练设备")
     predict = commands.add_parser("predict", help="对单段文本执行推理")
     predict.add_argument("--method", choices=METHODS, required=True)
     predict.add_argument("--text", required=True)
@@ -39,6 +40,8 @@ def main() -> None:
             case "train-bert":
                 from .train import train_bert
 
+                if args.device:
+                    config["bert"]["train_device"] = args.device
                 train_bert(config)
             case "predict":
                 model = load_predictor(args.method, config)
