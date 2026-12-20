@@ -11,7 +11,9 @@ conda activate .\.conda
 python -m streamlit run app.py
 ```
 
-在新电脑上，Python 版本由 Conda 管理，共用依赖版本在 `requirements.txt`。Windows 中如果 `conda activate` 提示 shell 尚未初始化，可以在 Anaconda Prompt 或执行过 `conda init powershell` 后重开的 PowerShell 中运行。
+新环境使用 Python 3.12。依赖对齐情感分类大作业的 PyTorch 2.7.1、Transformers 4.46.3、Tokenizers 0.20.3、huggingface-hub 0.36.2、NumPy 1.26.4、pandas 2.2.3 和 PyArrow 19.0.1。MSRA 预处理通过项目自己的下载脚本完成，`datasets` 由情感分类项目按需安装。
+
+Windows 中如果 `conda activate` 提示 shell 尚未初始化，可以在 Anaconda Prompt 或执行过 `conda init powershell` 后重开的 PowerShell 中运行。
 
 ```powershell
 conda env create -f environment.yml
@@ -28,11 +30,11 @@ python -m pip check
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-远程 Windows GPU 服务器在创建并激活 Conda 环境后，使用与 GPU 及 NVIDIA 驱动兼容的 PyTorch 构建。下面的 CUDA 12.6 命令对应此项目固定的 PyTorch 版本。先通过 `nvidia-smi` 检查服务器，再选择对应的官方 wheel 索引。训练时建议在服务器的配置副本中将 `train_device` 设为 `"cuda"`，这样 CUDA 不可用时会立即报错。 [PyTorch 安装版本说明](https://pytorch.org/get-started/previous-versions/)
+远程 Windows GPU 服务器默认沿用情感分类项目的 PyTorch CUDA 11.8 构建。先通过 `nvidia-smi` 检查服务器，可按显卡与驱动选择其他官方构建。 [PyTorch 安装版本说明](https://pytorch.org/get-started/previous-versions/)
 
 ```powershell
 nvidia-smi
-python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install "torch==2.7.1+cu118" --index-url https://download.pytorch.org/whl/cu118
 python -m pip install -r requirements.txt
 python -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
 ```
@@ -63,7 +65,7 @@ python -m unittest discover -s tests -v
 
 ```powershell
 nvidia-smi
-.\scripts\remote-bert.ps1 -Action Setup -CudaWheel cu126
+.\scripts\remote-bert.ps1 -Action Setup
 .\scripts\remote-bert.ps1 -Action Check
 ```
 
@@ -77,6 +79,16 @@ nvidia-smi
 
 ```powershell
 .\scripts\remote-bert.ps1 -Action Train -PrepareData
+```
+
+也可以复用已有的 Python 3.12 Conda 环境。将下方路径设为远程机器上的环境目录。把情感分类使用的 `datasets==3.6.0` 与本项目依赖一起交给 pip 解析，再用 `-CondaPrefix` 调用训练脚本。安装会修改该环境的依赖版本，已有训练结束后再执行。
+
+```powershell
+$envPath = "E:\YRH\conda_envs\yrh-zuoyepy312"
+conda run -p $envPath python -m pip install -r requirements.txt "datasets==3.6.0"
+conda run -p $envPath python -m pip check
+.\scripts\remote-bert.ps1 -Action Check -CondaPrefix $envPath
+.\scripts\remote-bert.ps1 -Action Train -CondaPrefix $envPath -PrepareData
 ```
 
 首次训练会拉取 Hugging Face 预训练权重和分词器。远程机器无法访问 Hugging Face 时，拷贝完整的预训练模型目录，并将服务器配置副本中的 `[bert].pretrained` 改成服务器本地目录。自定义配置通过 `-Config config.remote.toml` 传给脚本。在只能执行命令而无法运行 PowerShell 脚本的环境中，可在 Conda 环境中执行同一训练入口：
