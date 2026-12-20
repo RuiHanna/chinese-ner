@@ -14,6 +14,7 @@ from ner.predict import load_predictor
 
 LABELS = {"PER": "人名", "LOC": "地名", "ORG": "机构名"}
 METHODS = {"dictionary": "词典与规则", "bert": "BERT", "llm": "大语言模型"}
+COMPARE_NAMES = {"dictionary": "词典", "bert": "BERT", "llm": "DeepSeek"}
 SAMPLES = {
     "综合示例": "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会。",
     "实体边界": "北京大学位于北京，上海交通大学位于上海。",
@@ -21,7 +22,7 @@ SAMPLES = {
     "重复实体": "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会，第二天又回到上海。",
     "新闻片段": "新华社北京电，姚明在上海交通大学参加活动，随后前往北京大学与师生交流。",
 }
-SPLITS = {"full": "完整测试集", "subset": "固定测试子集", "validation": "验证集"}
+SPLITS = {"full": "完整测试集", "subset": "固定测试子集"}
 ERRORS = {"boundary": "边界错误", "label": "类别错误", "missed": "漏检", "spurious": "误检"}
 NAV = {
     "recognize": ":material/document_scanner: 实体识别",
@@ -172,30 +173,36 @@ def input_panel(config, status):
                 run_models(config, selected, text)
 
 
-def result_panel(method, text, result):
+def download_entities(method, entities):
+    payload = json.dumps({"entities": [asdict(entity) for entity in entities]}, indent=2, ensure_ascii=False)
+    st.download_button("导出 JSON", payload, file_name=f"{method}.json", mime="application/json",
+                       icon=":material/download:", key=f"save_{method}", on_click="ignore")
+
+
+def result_panel(method, text, result, *, preview=False):
     with st.container(border=True, key=f"result_{method}"):
-        heading("识别结果", METHODS[method])
+        if preview:
+            count = f"{len(result['entities'])} 个实体" if "entities" in result else ""
+            heading(METHODS[method], count)
+        else:
+            heading("识别结果", METHODS[method])
         if "error" in result:
             st.error(result["error"])
             return
         entities = result["entities"]
         counts = Counter(entity.label for entity in entities)
         st.html('<div class="counts">' + "".join(
-            f'<div class="count {key}"><span class="dot"></span>{name}<small>{key}</small>'
+            f'<div class="count {key}"><span class="count-label">{name}</span>'
             f'<strong>{counts[key]}</strong></div>' for key, name in LABELS.items()) + '</div>')
         st.html(highlighted(text, entities))
-        if result["audit"] is not None:
-            audit = result["audit"]
-            source = "本地缓存" if result["cache_hit"] else "API 响应"
-            st.caption(f"{source} · 程序定位 · 位置不明确 {audit['ambiguous']} 项 · 已过滤 {audit['invalid']} 项无效实体、"
-                       f"{audit['duplicate']} 项重复、{audit['overlap']} 项重叠")
-        details, export = st.columns([3, 1.8], vertical_alignment="center")
-        payload = json.dumps({"entities": [asdict(e) for e in entities]}, indent=2, ensure_ascii=False)
+        if preview:
+            download_entities(method, entities)
+            return
+        details, export = st.columns([2.2, 1.6], vertical_alignment="center")
         with details:
             heading("实体明细", f"共 {len(entities)} 个")
         with export:
-            st.download_button("导出 JSON", payload, file_name=f"{method}.json", mime="application/json",
-                               icon=":material/download:", key=f"save_{method}", on_click="ignore")
+            download_entities(method, entities)
         if entities:
             table(["实体文本", "类别", "起点", "终点"], [
                 [escape(e.text), f'<span class="badge {e.label}">{LABELS[e.label]} · {e.label}</span>',
@@ -204,6 +211,39 @@ def result_panel(method, text, result):
             st.caption("位置从 0 开始计数，起点包含在内，终点不包含在内。")
         else:
             st.info("未识别到实体。可以换一个示例或尝试其他方法。")
+
+
+def compare_entities(results):
+    mentions = {}
+    for method, result in results.items():
+        for entity in result.get("entities", []):
+            span = (entity.start, entity.end, entity.text)
+            mentions.setdefault(span, {})[method] = entity.label
+    with st.container(border=True, key="report_entity_comparison"):
+        heading("实体对照", f"共 {len(mentions)} 处")
+        if not mentions:
+            st.info("当前没有可对照的实体。")
+            return
+        rows = []
+        for (start, end, surface), labels in sorted(mentions.items()):
+            cells = [escape(surface), f"[{start}, {end})"]
+            for method in results:
+                label = labels.get(method)
+                if label:
+                    cells.append(f'<span class="badge {label}" title="{LABELS[label]}">{label}</span>')
+                else:
+                    cells.append('<span class="missing-entity">—</span>')
+            rows.append(cells)
+        table(["实体文本", "位置", *(COMPARE_NAMES[method] for method in results)], rows)
+        st.caption("位置从 0 开始，左闭右开。同一行对照原文中同一处实体，横线表示该方法没有返回这一位置。")
+
+
+def show_llm_diagnostics(result):
+    audit = result.get("audit")
+    if audit and any(audit.values()):
+        source = "本地缓存" if result["cache_hit"] else "API 响应"
+        st.caption(f"DeepSeek · {source} · 位置不明确 {audit['ambiguous']} 项 · 无效 {audit['invalid']} 项"
+                   f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
 
 
 def recognize(config, status):
@@ -228,17 +268,17 @@ def recognize(config, status):
         elif len(output) == 1:
             method, result = next(iter(output.items()))
             result_panel(method, original, result)
+            if method == "llm":
+                show_llm_diagnostics(result)
         else:
-            heading("方法对比", "各方法识别的实体数量")
-            st.html('<div class="counts">' + "".join(
-                f'<div class="count"><span>{METHODS[method]}</span>'
-                f'<strong>{len(result["entities"]) if "entities" in result else "—"}</strong></div>'
-                for method, result in output.items()
-            ) + '</div>')
+            compare_entities(output)
     if current and len(output) > 1:
-        for column, (method, result) in zip(st.columns(len(output)), output.items(), strict=True):
-            with column:
-                result_panel(method, original, result)
+        with st.container(key="model_previews"):
+            for column, (method, result) in zip(st.columns(len(output)), output.items(), strict=True):
+                with column:
+                    result_panel(method, original, result, preview=True)
+        if "llm" in output:
+            show_llm_diagnostics(output["llm"])
 
 
 def comparison(config, page):
@@ -246,6 +286,8 @@ def comparison(config, page):
     with title:
         heading("实验分析" if page == "metrics" else "错误案例", "MSRA")
     with scope:
+        if st.session_state.get("scope") not in SPLITS:
+            st.session_state.pop("scope", None)
         split = st.segmented_control("评价范围", list(SPLITS), format_func=SPLITS.get,
                                      default="full", label_visibility="collapsed", key="scope") or "full"
     directory = config["paths"]["results"] / split

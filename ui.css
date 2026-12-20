@@ -44,7 +44,7 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 [class*="st-key-option_"] label {margin:0}
 [class*="st-key-option_"] label p {font-size:15px;font-weight:600;color:#35415b}
 .status {display:flex;align-items:center;justify-content:flex-end;gap:6px;font-size:13px;white-space:nowrap}
-.status:before,.dot {content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.status:before {content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
 .pending {color:#818da3}
 .pending:before {color:#b8c0cf}
 .ready {color:#16836d}
@@ -56,19 +56,25 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 .PER,.seen {--color:#5846d2;--tint:#f0edff;--point:#7966ed}
 .LOC,.unseen {--color:#057967;--tint:#e3f7f1;--point:#12af91}
 .ORG {--color:#a7500b;--tint:#fff1df;--point:#ed953c}
-.counts {display:grid;grid-template-columns:repeat(3, minmax(0,1fr));gap:12px;margin:4px 0}
-.count {display:flex;align-items:center;gap:6px;padding:13px 15px;color:var(--color,#5544d4);
- background:var(--tint,#eeecff);border-radius:11px;font-size:14px;font-weight:600;white-space:nowrap}
-.dot {background:var(--point);width:8px;height:8px}
-.count small {font-weight:500;font-size:12px}
-.count strong {margin-left:auto;font-size:23px;line-height:1.4;font-weight:650}
+.counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:4px 0}
+.count {display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;padding:10px;color:var(--color);
+ background:var(--tint);border-radius:10px;font-size:14px;font-weight:600}
+.count-label {overflow-wrap:anywhere}
+.count strong {margin-left:auto;max-width:100%;font-size:20px;line-height:1.15;font-weight:650;
+ font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.st-key-model_previews [data-testid="stHorizontalBlock"] {
+ display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));align-items:stretch;gap:1rem;
+}
+.st-key-model_previews [data-testid="stColumn"] {width:100%!important;min-width:0!important}
+.st-key-model_previews .passage {height:150px}
 .passage {font-size:17px;line-height:2.35;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 2px 20px;
  border-bottom:1px solid var(--line);max-height:360px;overflow:auto;color:#26324c}
 .tag {color:var(--color);background:var(--tint);border-radius:6px;padding:0 6px;font-weight:600;
  display:inline-block;max-width:98%;line-height:1.75;margin:0 2px;white-space:pre-wrap}
 .tag b {font-family:"Segoe UI",sans-serif;font-size:11px;margin-left:6px;letter-spacing:.3px;vertical-align:2px}
 .stDownloadButton {display:flex;justify-content:flex-end}
-.stDownloadButton button {border:none;color:#5749cc;background:#f5f4ff;border-radius:8px;min-height:34px}
+.stDownloadButton button {border:none;color:#5749cc;background:#f5f4ff;border-radius:8px;min-height:34px;
+ padding:6px 10px;white-space:nowrap;flex-wrap:nowrap}
 .stDownloadButton button p {font-size:13px;font-weight:600}
 .table-scroll {border:1px solid var(--line);border-radius:11px;overflow:auto;max-height:400px}
 .ner-table {width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
@@ -77,6 +83,9 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 .ner-table td {color:#43506a;border-top:1px solid #edf0f6}
 .ner-table td:first-child {font-weight:600;color:#26324c}
 .ner-table tr:hover {background:#fbfcff}
+.st-key-report_entity_comparison .ner-table td,.st-key-report_entity_comparison .ner-table th {padding:10px}
+.st-key-report_entity_comparison .ner-table td:first-child {max-width:16rem;white-space:normal;overflow-wrap:anywhere}
+.missing-entity {color:var(--muted)}
 .badge {border-radius:6px;padding:4px 8px;color:var(--color);background:var(--tint);font-size:12px;font-weight:600}
 .stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stCaptionContainer"] p {color:#697790;font-size:13px;line-height:1.65}
 .st-key-input_panel textarea {background:#fafbfe}
@@ -89,7 +98,6 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 @media (max-width:1080px) {
   .stMainBlockContainer {padding:0 1.5rem 2rem}
   .count {padding:10px;gap:5px}
-  .count small {display:none}
   .brand {font-size:18px}
   .st-key-nav button {padding:0 8px}
 }
@@ -103,7 +111,9 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
   .counts {gap:6px}
   .count {padding:8px;font-size:13px}
   .count strong {font-size:19px}
+  .st-key-model_previews .passage {height:auto;max-height:220px}
   .ner-table td,.ner-table th {padding:10px}
+  .st-key-report_entity_comparison .ner-table td,.st-key-report_entity_comparison .ner-table th {padding:8px 6px}
   .st-key-nav button p {font-size:13px}
   .st-key-nav button {padding:0 6px}
   .section-title {font-size:16px}
