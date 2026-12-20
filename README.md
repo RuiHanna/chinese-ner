@@ -99,6 +99,14 @@ conda run --no-capture-output -n chinese-ner-gpu python -m ner train-bert --devi
 
 训练使用 Hugging Face 的 `google-bert/bert-base-chinese` 和线性分类头。每个原始字符对应一个模型位置，超出单个窗口的文本按字符切窗，重叠上下文只参与编码。交叉熵忽略特殊位置、补齐位置和仅作上下文的字符。验证与推理都先拼回整句 BIO，再计算实体指标。混合精度在 CUDA 上启用，梯度累积和批大小均可配置。每轮训练后只以验证集实体级 F1 选择最佳模型。固定随机种子并记录环境，同一配置在不同硬件上可能出现数值差异。 [bert-base-chinese 模型卡](https://huggingface.co/google-bert/bert-base-chinese)
 
+训练时会显示当前轮次、已完成的 batch 数、当前轮累计平均训练 loss 和预计剩余时间。直接在终端运行时进度条会在同一行刷新。通过 `tee` 保存日志时，进度会按约 10 秒的间隔写成独立行。完成本轮训练后会显示验证状态，验证指标与训练曲线随轮次保存。以下命令在 Linux 仓库根目录运行。
+
+```bash
+mkdir -p artifacts
+set -o pipefail
+python -u -m ner train-bert --device cuda 2>&1 | tee artifacts/bert-train.log
+```
+
 训练结束后，用 SCP 或 SFTP 将整个 `artifacts/bert/` 复制回本机仓库的相同路径，其中 `best/` 包含权重、Tokenizer、模型配置与标签映射，外层有 `history.csv`、`run.json`、`training.png`。CPU 推理由本地目录直接加载。若要保留多次训练，给各次运行指定独立的 `bert_model` 和 `bert_history` 路径。
 
 ```powershell

@@ -1,7 +1,10 @@
+from datetime import timedelta
 import math
 import os
 import platform
 import subprocess
+import sys
+from time import monotonic
 
 import torch
 from torch.nn import functional as F
@@ -27,6 +30,15 @@ def loss_sum(logits, labels):
     return F.cross_entropy(
         logits.flatten(0, 1), labels.flatten(), ignore_index=IGNORE_INDEX, reduction="sum"
     )
+
+
+def format_progress(epoch, epochs, completed, total, loss=None, eta_seconds=None):
+    width = 16
+    filled = completed * width // total
+    bar = "#" * filled + "-" * (width - filled)
+    loss_text = "--" if loss is None else f"{loss:.4f}"
+    eta = "--" if eta_seconds is None else str(timedelta(seconds=math.ceil(eta_seconds)))
+    return f"Epoch {epoch}/{epochs} [{bar}] {completed}/{total} batches | loss {loss_text} | ETA {eta}"
 
 
 @torch.inference_mode()
@@ -105,7 +117,9 @@ def train_bert(config: dict) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=options["learning_rate"],
                                   weight_decay=options["weight_decay"])
     accumulation = options["gradient_accumulation"]
-    updates = math.ceil(len(train_loader) / accumulation) * options["max_epochs"]
+    epochs = options["max_epochs"]
+    batches = len(train_loader)
+    updates = math.ceil(batches / accumulation) * epochs
     scheduler = get_linear_schedule_with_warmup(
         optimizer, round(updates * options["warmup_fraction"]), updates,
     )
@@ -125,12 +139,17 @@ def train_bert(config: dict) -> None:
         "train_sha256": split_hashes["train"],
         "validation_sha256": split_hashes["validation"],
     })
-    for epoch in range(1, options["max_epochs"] + 1):
+    interactive = sys.stderr.isatty() and os.getenv("TERM") != "dumb"
+    report_interval = 1.0 if interactive else 10.0
+    for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
         total_chars = 0
         update_chars = 0
         optimizer.zero_grad(set_to_none=True)
+        epoch_start = monotonic()
+        next_report = epoch_start
+        print(format_progress(epoch, epochs, 0, batches), file=sys.stderr, flush=True)
         for step, (_, batch) in enumerate(train_loader, 1):
             chars = int((batch["labels"] != IGNORE_INDEX).sum())
             total_chars += chars
@@ -141,7 +160,7 @@ def train_bert(config: dict) -> None:
                 loss = loss_sum(model(**batch).logits, labels)
             scaler.scale(loss).backward()
             total_loss += float(loss.detach())
-            if step % accumulation == 0 or step == len(train_loader):
+            if step % accumulation == 0 or step == batches:
                 scaler.unscale_(optimizer)
                 for parameter in model.parameters():
                     if parameter.grad is not None:
@@ -155,6 +174,18 @@ def train_bert(config: dict) -> None:
                 optimizer.zero_grad(set_to_none=True)
                 update_chars = 0
 
+            now = monotonic()
+            if now >= next_report or step == batches:
+                eta = (now - epoch_start) * (batches - step) / step
+                line = format_progress(epoch, epochs, step, batches, total_loss / total_chars, eta)
+                if interactive:
+                    print("\r\033[K" + line, end="\n" if step == batches else "",
+                          file=sys.stderr, flush=True)
+                else:
+                    print(line, file=sys.stderr, flush=True)
+                next_report = now + report_interval
+
+        print(f"Epoch {epoch}/{epochs} 验证中…", flush=True)
         val_loss, scores = validate(model, valid_loader, validation_rows, device, amp)
         record = {
             "epoch": epoch, "train_loss": total_loss / total_chars, "validation_loss": val_loss,
