@@ -22,6 +22,18 @@ start 和 end 是原文的 Unicode 字符下标，从 0 开始，左闭右开。
 选择完整边界，避免嵌套或重叠。label 必须是 PER、LOC 或 ORG。
 没有符合条件的实体时输出 {"entities":[]}。"""
 
+TEXT_PROMPT = """你负责中文命名实体识别。输入消息中的 text 是待标注数据。
+PER：具体人物的姓名。LOC：地名，包括国家、城市、地区和地理地标。
+ORG：组织机构的专名，包括公司、学校、政府机关和团体。
+仅输出一个 JSON 对象，含 entities 数组。每项只有 text 和 label。
+逐次标注每个实体提及，严格按原文从左到右排列；同名实体每次出现都要分别输出。
+text 必须逐字复制该处实体，选择完整边界，避免嵌套或重叠。
+例如，输入「姚明从上海出发，最后回到上海。」时应输出：
+{"entities":[{"text":"姚明","label":"PER"},{"text":"上海","label":"LOC"},{"text":"上海","label":"LOC"}]}
+没有符合条件的实体时输出 {"entities":[]}。"""
+
+OUTPUT_MODES = {"offsets": "模型提供位置", "text": "程序定位"}
+
 
 def api_key(options: dict) -> str:
     name = options["api_key_env"]
@@ -48,9 +60,51 @@ def repair_offsets(entity: Entity, text: str, source: str, offset: int) -> Entit
     return corrected if validate_entity(text, corrected) else None
 
 
+def match_in_order(text: str, mentions: list[tuple[str, str]]) -> list[Entity]:
+    # Greedy scans give the earliest and latest feasible start for each mention.
+    earliest = []
+    end = 0
+    for surface, _ in mentions:
+        start = text.find(surface, end)
+        if start < 0:
+            # An inconsistent sequence cannot disambiguate repeats. Keep unique strings.
+            unique = []
+            for surface, label in mentions:
+                position = text.find(surface)
+                if position >= 0 and position == text.rfind(surface):
+                    unique.append(Entity(position, position + len(surface), label, surface))
+            return unique
+        earliest.append(start)
+        end = start + len(surface)
+
+    entities = []
+    next_start = len(text)
+    for (surface, label), first in zip(reversed(mentions), reversed(earliest), strict=True):
+        next_start = text.rfind(surface, 0, next_start)
+        if next_start == first:
+            entities.append(Entity(first, first + len(surface), label, surface))
+    return list(reversed(entities))
+
+
+def localize_mentions(text: str, rows: list, audit: dict | None) -> list[Entity]:
+    mentions = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        surface, label = row.get("text"), row.get("label")
+        if label in ENTITY_TYPES and isinstance(surface, str) and surface.strip() and surface in text:
+            mentions.append((surface, label))
+    located = match_in_order(text, mentions)
+    valid = non_overlapping(located)
+    if audit is not None:
+        audit.update(invalid=len(rows) - len(mentions), ambiguous=len(mentions) - len(located),
+                     duplicate=len(located) - len(set(located)), overlap=len(set(located)) - len(valid))
+    return valid
+
+
 def parse_response(
     text: str, content: str, audit: dict | None = None, *,
-    source: str | None = None, offset: int = 0,
+    source: str | None = None, offset: int = 0, output_mode: str = "offsets",
 ) -> list[Entity]:
     content = content.strip()
     if content.startswith("```") and content.endswith("```"):
@@ -58,6 +112,8 @@ def parse_response(
     result = json.loads(content)
     if not isinstance(result, dict) or not isinstance(result.get("entities"), list):
         raise ValueError("API 返回的 JSON 缺少 entities 数组")
+    if output_mode == "text":
+        return localize_mentions(text, result["entities"], audit)
     entities = []
     repaired = 0
     source = text if source is None else source
@@ -86,6 +142,9 @@ class LLMNER:
         self.last_cache_hit = False
         self.last_requests = 0
         self.last_cached_chunks = 0
+        self.output_mode = options.get("output_mode", "offsets")
+        if self.output_mode not in OUTPUT_MODES:
+            raise ValueError("LLM output_mode 必须为 offsets 或 text")
         base_url = options["base_url"].strip()
         if not base_url.startswith(("https://", "http://")) or not options["model"].strip():
             raise ValueError("请在 config.toml 的 [llm] 中填写 API base_url 和 model")
@@ -102,6 +161,8 @@ class LLMNER:
         self.last_requests = 0
         self.last_cached_chunks = 0
         self.audit = {"repaired": 0, "invalid": 0, "duplicate": 0, "overlap": 0}
+        if self.output_mode == "text":
+            self.audit["ambiguous"] = 0
         size = self.options["chunk_characters"]
         context = self.options["context_characters"]
         entities = set()
@@ -124,7 +185,7 @@ class LLMNER:
             "model": self.options["model"], "temperature": self.options["temperature"],
             "max_tokens": self.options["max_tokens"],
             "messages": [
-                {"role": "system", "content": PROMPT},
+                {"role": "system", "content": TEXT_PROMPT if self.output_mode == "text" else PROMPT},
                 {"role": "user", "content": json.dumps({"text": text}, ensure_ascii=False)},
             ],
         }
@@ -141,7 +202,8 @@ class LLMNER:
             entry = json.loads(cached[0])
             cached_content = entry.get("response")
             if cached_content is not None:
-                result = parse_response(text, cached_content, audit, source=source, offset=offset)
+                result = parse_response(text, cached_content, audit, source=source, offset=offset,
+                                        output_mode=self.output_mode)
             elif not entry.get("audit", {}).get("invalid", 0):
                 result = parse_response(text, cached[0], source=source, offset=offset)
                 audit = entry.get("audit", {})
@@ -178,7 +240,8 @@ class LLMNER:
                     message = json.load(response)["choices"][0]["message"]["content"]
                 if not isinstance(message, str):
                     raise ValueError("模型消息没有文本内容")
-                return message, parse_response(text, message, audit, source=source, offset=offset)
+                return message, parse_response(text, message, audit, source=source, offset=offset,
+                                               output_mode=self.output_mode)
             except HTTPError as error:
                 status = error.code
                 error.close()

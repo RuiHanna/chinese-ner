@@ -47,6 +47,7 @@ train_device = "auto"
 inference_device = "cpu"
 
 [llm]
+output_mode = "offsets"
 base_url = "https://api.deepseek.com"
 model = "deepseek-flash"
 temperature = 0.0

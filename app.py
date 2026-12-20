@@ -9,7 +9,7 @@ import streamlit as st
 from ner.config import ROOT, load_config
 from ner.entities import Entity
 from ner.io import read_json, read_jsonl
-from ner.llm import api_key
+from ner.llm import OUTPUT_MODES, api_key
 from ner.predict import load_predictor
 
 LABELS = {"PER": "人名", "LOC": "地名", "ORG": "机构名"}
@@ -18,6 +18,7 @@ SAMPLES = {
     "综合示例": "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会。",
     "实体边界": "北京大学位于北京，上海交通大学位于上海。",
     "陌生人名": "张小禾从上海来到北京大学。",
+    "重复实体": "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会，第二天又回到上海。",
     "新闻片段": "新华社北京电，姚明在上海交通大学参加活动，随后前往北京大学与师生交流。",
 }
 SPLITS = {"full": "完整测试集", "subset": "固定测试子集", "validation": "验证集"}
@@ -110,6 +111,8 @@ def run_models(config, methods, text):
                                "cache_hit": getattr(model, "last_cache_hit", False)}
         except (OSError, ValueError, RuntimeError, ImportError) as error:
             results[method] = {"error": str(error)}
+        if method == "llm":
+            results[method]["output_mode"] = config["llm"].get("output_mode", "offsets")
     st.session_state.output = (text, results)
 
 
@@ -164,6 +167,10 @@ def input_panel(config, status):
                     st.html(f'<div class="status {indicator}">{status[method]}</div>')
         state.methods = selected
         if "llm" in selected:
+            default_mode = config["llm"].get("output_mode", "offsets")
+            mode = st.radio("LLM 定位方式", list(OUTPUT_MODES), index=list(OUTPUT_MODES).index(default_mode),
+                            format_func=OUTPUT_MODES.get, horizontal=True, key="llm_mode")
+            config = config | {"llm": config["llm"] | {"output_mode": mode}}
             st.caption(f"将文本提交给 {config['llm']['model']}，未缓存的请求会消耗 API 额度。")
         if st.button("开始识别", type="primary", icon=":material/center_focus_strong:",
                      disabled=not text.strip() or not selected, use_container_width=True):
@@ -186,7 +193,11 @@ def result_panel(method, text, result):
         if result["audit"] is not None:
             audit = result["audit"]
             source = "本地缓存" if result["cache_hit"] else "API 响应"
-            st.caption(f"{source} · 已纠正 {audit['repaired']} 项位置 · 已过滤 {audit['invalid']} 项格式或位置错误、"
+            if result["output_mode"] == "text":
+                positions = f"程序定位 · 已过滤 {audit['ambiguous']} 项位置不明确的提及"
+            else:
+                positions = f"已纠正 {audit['repaired']} 项位置"
+            st.caption(f"{source} · {positions} · 已过滤 {audit['invalid']} 项格式或位置错误、"
                        f"{audit['duplicate']} 项重复、{audit['overlap']} 项重叠")
         details, export = st.columns([3, 1.8], vertical_alignment="center")
         payload = json.dumps({"entities": [asdict(e) for e in entities]}, indent=2, ensure_ascii=False)
@@ -219,6 +230,8 @@ def recognize(config, status):
         input_panel(config, status)
     original, output = state.output
     current = bool(output) and original == state.draft and list(output) == state.methods
+    if current and "llm" in output:
+        current = output["llm"].get("output_mode", "offsets") == state.llm_mode
     with right:
         if not current:
             with st.container(border=True, key="empty_panel"):
@@ -280,8 +293,11 @@ def metrics_page(config, directory, results):
         table(["识别方法", "精确率 P", "召回率 R", "F1", "每条平均耗时"], rows)
         st.caption("按实体微平均，要求起点、终点和类别完全匹配。耗时排除缓存命中，API 耗时包含网络往返。")
         if "llm" in results and results["llm"].get("llm_validation"):
-            audit = results["llm"]["llm_validation"]
-            st.caption(f"LLM 校验 · 已纠正位置 {audit.get('repaired', 0)} 项 · 无效 {audit['invalid']} 项"
+            summary = results["llm"]
+            audit = summary["llm_validation"]
+            mode = summary.get("llm_output_mode", "offsets")
+            st.caption(f"LLM 校验 · {OUTPUT_MODES[mode]} · 已纠正位置 {audit.get('repaired', 0)} 项"
+                       f" · 位置不明确 {audit.get('ambiguous', 0)} 项 · 无效 {audit['invalid']} 项"
                        f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
     left, right = st.columns(2, gap="medium")
     for column, title, groups in [

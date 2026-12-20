@@ -10,10 +10,59 @@ from urllib.error import URLError
 
 from ner.config import load_config
 from ner.entities import Entity
-from ner.llm import LLMNER, parse_response
+from ner.llm import LLMNER, TEXT_PROMPT, parse_response
 
 
 class LLMTests(unittest.TestCase):
+    def test_program_locates_both_occurrences_in_repeated_demo(self):
+        text = "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会，第二天又回到上海。"
+        expected = [
+            Entity(0, 2, "PER", "姚明"), Entity(3, 5, "LOC", "上海"),
+            Entity(7, 11, "ORG", "北京大学"), Entity(24, 28, "ORG", "清华大学"),
+            Entity(40, 42, "LOC", "上海"),
+        ]
+        rows = [{"text": entity.text, "label": entity.label} for entity in expected]
+        response = json.dumps({"choices": [{"message": {"content": json.dumps({"entities": rows})}}]}).encode()
+        config = load_config()["llm"] | {
+            "base_url": "http://localhost/v1", "model": "mock", "output_mode": "text",
+        }
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {config["api_key_env"]: "mock"}):
+            cache = Path(directory) / "test.sqlite3"
+            with patch("ner.llm.urlopen", return_value=BytesIO(response)) as send:
+                model = LLMNER(config, cache)
+                self.assertEqual(model.predict(text), expected)
+                self.assertEqual(model.audit["ambiguous"], 0)
+                request = json.loads(send.call_args.args[0].data)
+                self.assertEqual(request["messages"][0]["content"], TEXT_PROMPT)
+                self.assertEqual(model.predict(text), expected)
+                self.assertTrue(model.last_cache_hit)
+                send.assert_called_once()
+
+    def test_program_leaves_ambiguous_repeat_out_and_keeps_anchored_repeat(self):
+        text = "上海的姚明来到北京大学，然后返回上海、上海。"
+        shanghai = {"text": "上海", "label": "LOC"}
+        person = {"text": "姚明", "label": "PER"}
+        university = {"text": "北京大学", "label": "ORG"}
+        audit = {}
+        content = json.dumps({"entities": [shanghai, person, university, shanghai]})
+        result = parse_response(text, content, audit, output_mode="text")
+        self.assertEqual([(e.text, e.start) for e in result], [("上海", 0), ("姚明", 3), ("北京大学", 7)])
+        self.assertEqual(audit["ambiguous"], 1)
+
+    def test_program_uses_nonoverlapping_entity_order(self):
+        text = "北京大学在北京。"
+        content = '{"entities":[{"text":"北京大学","label":"ORG"},{"text":"北京","label":"LOC"}]}'
+        self.assertEqual(parse_response(text, content, output_mode="text"),
+                         [Entity(0, 4, "ORG", "北京大学"), Entity(5, 7, "LOC", "北京")])
+
+    def test_program_keeps_unique_entities_when_order_is_inconsistent(self):
+        text = "上海的姚明回到上海。"
+        content = '{"entities":[{"text":"姚明","label":"PER"},{"text":"上海","label":"LOC"},{"text":"上海","label":"LOC"}]}'
+        audit = {}
+        self.assertEqual(parse_response(text, content, audit, output_mode="text"),
+                         [Entity(3, 5, "PER", "姚明")])
+        self.assertEqual(audit["ambiguous"], 2)
+
     def test_deepseek_json_validation_and_cached_audit(self):
         config = load_config()["llm"] | {"base_url": "https://api.deepseek.com", "model": "deepseek-flash",
                                           "thinking": False, "json_mode": True}
