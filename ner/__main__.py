@@ -25,6 +25,7 @@ def main() -> None:
     evaluate = commands.add_parser("evaluate", help="评价指定方法并保存指标、案例和图表")
     evaluate.add_argument("--methods", choices=METHODS, nargs="+", required=True)
     evaluate.add_argument("--split", choices=("validation", "full", "subset"), required=True)
+    evaluate.add_argument("--llm-workers", type=int, default=1, help="大语言模型评估的并发数")
     args = parser.parse_args()
     config = load_config(args.config)
 
@@ -49,7 +50,7 @@ def main() -> None:
             case "evaluate":
                 from .experiment import run_experiment
 
-                run_experiment(config, args.methods, args.split)
+                run_experiment(config, args.methods, args.split, llm_workers=args.llm_workers)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"运行失败：{error}\n")
 

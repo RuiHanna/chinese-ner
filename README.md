@@ -142,6 +142,8 @@ python -m ner evaluate --split subset --methods dictionary bert llm
 python -m streamlit run app.py
 ```
 
+LLM 批量评估可以用 `--llm-workers` 指定请求并发数。程序会先验证一个样本，再启动并发，并按样本 ID 原顺序输出。用同一配置先跑子集，再跑全量，可以复用子集响应。报告记录并发数，平均耗时仍按各文本的实际处理时间计算。
+
 评价要求实体的起点、终点与类别完全匹配。整体指标按实体累计 TP、FP、FN 后做微平均。已登录实体定义为训练集中出现过的「原文字符串、类别」组合，预测和金标分别按同一词汇表分组。错误分析优先配对边界相同但类别错误的实体，其次匹配同类别中位置重叠的实体，余项归为漏检和误检。不同错误类型的配对只用于案例分析。
 
 `artifacts/results/full` 与 `artifacts/results/subset` 各自保存每个方法的预测、错误案例、CSV 指标、JSON 摘要和比较图。图表只合并数据清单和样本 ID 一致的结果。词典与 BERT 的测速为本机单文本调用，包含编码及解码，模型加载时间单列。LLM 的未缓存耗时包含网络往返、服务推理和重试，缓存命中单独记数。运行前可在 `[experiment].network_notes` 记录本机网络连接条件。

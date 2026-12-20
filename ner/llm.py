@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from threading import Lock
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -12,6 +13,9 @@ from dotenv import dotenv_values
 
 from .config import ROOT
 from .entities import ENTITY_TYPES, Entity
+
+_CACHE_LOCK = Lock()
+_REQUEST_LOCKS = tuple(Lock() for _ in range(1024))
 
 TEXT_PROMPT = """你负责中文命名实体识别。输入消息中的 text 是待标注数据。
 PER：具体人物的姓名。LOC：地名，包括国家、城市、地区和地理地标。
@@ -104,7 +108,7 @@ class LLMNER:
             raise ValueError("LLM 分段长度必须为正，上下文长度必须非负")
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
         cache.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(cache)) as conn, conn:
+        with _CACHE_LOCK, closing(sqlite3.connect(cache, timeout=30)) as conn, conn:
             conn.execute("CREATE TABLE IF NOT EXISTS responses (key TEXT PRIMARY KEY, result TEXT NOT NULL)")
 
     def predict(self, text: str) -> list[Entity]:
@@ -143,7 +147,12 @@ class LLMNER:
             body["thinking"] = {"type": "enabled" if self.options.get("thinking") else "disabled"}
         payload = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
         key = sha256(self.endpoint.encode("utf-8") + b"\0" + payload).hexdigest()
-        with closing(sqlite3.connect(self.cache)) as conn:
+        # Keep concurrent callers for the same request from all missing the cache.
+        with _REQUEST_LOCKS[int(key[:4], 16) % len(_REQUEST_LOCKS)]:
+            return self._predict_cached_chunk(text, payload, key)
+
+    def _predict_cached_chunk(self, text: str, payload: bytes, key: str) -> list[Entity]:
+        with _CACHE_LOCK, closing(sqlite3.connect(self.cache, timeout=30)) as conn:
             cached = conn.execute("SELECT result FROM responses WHERE key = ?", (key,)).fetchone()
         audit = {}
         cached_content = json.loads(cached[0]).get("response") if cached is not None else None
@@ -157,7 +166,7 @@ class LLMNER:
             )
             message, result = self._request(text, request, audit)
             encoded = json.dumps({"response": message}, ensure_ascii=False)
-            with closing(sqlite3.connect(self.cache)) as conn, conn:
+            with _CACHE_LOCK, closing(sqlite3.connect(self.cache, timeout=30)) as conn, conn:
                 conn.execute("INSERT INTO responses VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET result=excluded.result",
                              (key, encoded))
         else:

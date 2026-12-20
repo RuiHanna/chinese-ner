@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
@@ -12,6 +14,27 @@ from ner.llm import LLMNER, TEXT_PROMPT, parse_response
 
 
 class LLMTests(unittest.TestCase):
+    def test_concurrent_calls_share_a_cached_response(self):
+        config = load_config()["llm"] | {"base_url": "http://localhost/v1", "model": "mock"}
+        text = "北京"
+        content = '{"entities":[{"text":"北京","label":"LOC"}]}'
+        response = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+        workers = 8
+        barrier = Barrier(workers, timeout=10)
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {config["api_key_env"]: "mock"}):
+            cache = Path(directory) / "test.sqlite3"
+
+            def run(_):
+                model = LLMNER(config, cache)
+                barrier.wait()
+                return model.predict(text)
+
+            with patch("ner.llm.urlopen", return_value=BytesIO(response)) as send:
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    results = list(executor.map(run, range(workers)))
+                self.assertEqual(results, [[Entity(0, 2, "LOC", "北京")]] * workers)
+                send.assert_called_once()
+
     def test_program_locates_both_occurrences_in_repeated_demo(self):
         text = "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会，第二天又回到上海。"
         expected = [

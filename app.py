@@ -283,6 +283,8 @@ def metrics_page(config, directory, results):
         if "llm" in results and results["llm"].get("llm_validation"):
             summary = results["llm"]
             audit = summary["llm_validation"]
+            if summary.get("workers", 1) > 1:
+                st.caption(f"DeepSeek 评估最多 {summary['workers']} 个并发。表中耗时为单条文本平均值。")
             if summary.get("llm_output_mode") == "text":
                 st.caption(f"LLM 校验 · 位置不明确 {audit['ambiguous']} 项 · 无效 {audit['invalid']} 项"
                            f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")

@@ -1,4 +1,5 @@
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from hashlib import sha256 as hash_bytes
 from pathlib import Path
@@ -6,6 +7,7 @@ import json
 import os
 import platform
 from statistics import mean, median
+from threading import local
 from time import perf_counter
 
 from .data import sha256
@@ -16,9 +18,11 @@ from .io import read_json, read_jsonl, write_csv, write_json, write_jsonl
 from .predict import load_predictor
 
 
-def run_experiment(config: dict, methods: list[str], split: str) -> None:
+def run_experiment(config: dict, methods: list[str], split: str, *, llm_workers: int = 1) -> None:
     from .plots import plot_experiment
 
+    if llm_workers < 1:
+        raise ValueError("LLM 并发数必须为正整数")
     paths = config["paths"]
     processed = paths["processed"]
     source = "validation" if split == "validation" else "test"
@@ -44,11 +48,53 @@ def run_experiment(config: dict, methods: list[str], split: str) -> None:
     known = vocabulary(build_dictionary(read_jsonl(processed / "train.jsonl")))
     output = paths["results"] / split
     for method in dict.fromkeys(methods):
-        evaluate_method(config, output / method, method, test, known, comparison_id)
+        evaluate_method(config, output / method, method, test, known, comparison_id,
+                        workers=llm_workers if method == "llm" else 1)
     plot_experiment(output, comparison_id)
 
 
-def evaluate_method(config, output: Path, method, rows, known, comparison_id):
+def infer_row(model, row):
+    start = perf_counter()
+    predicted = model.predict(row["text"])
+    elapsed = perf_counter() - start
+    return predicted, {
+        "seconds": elapsed,
+        "cache_hit": getattr(model, "last_cache_hit", False),
+        "api_requests": getattr(model, "last_requests", 0),
+        "cached_chunks": getattr(model, "last_cached_chunks", 0),
+        "llm_validation": getattr(model, "audit", None),
+    }
+
+
+def infer_llm_rows(config, model, rows, workers):
+    # Exercise one real sample before dispatching a batch so setup failures stop early.
+    results = [None] * len(rows)
+    results[0] = infer_row(model, rows[0])
+    print(f"llm: 1/{len(rows)} 样本完成，最多 {workers} 个并发", flush=True)
+    state = local()
+
+    def predict(row):
+        if not hasattr(state, "model"):
+            state.model = load_predictor("llm", config)
+        return infer_row(state.model, row)
+
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        pending = {pool.submit(predict, row): index for index, row in enumerate(rows[1:], 1)}
+        for completed, future in enumerate(as_completed(pending), 2):
+            index = pending[future]
+            try:
+                results[index] = future.result()
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise RuntimeError(f"{rows[index]['id']} 推理失败：{exc}") from exc
+            if completed % 25 == 0 or completed == len(rows):
+                print(f"llm: {completed}/{len(rows)} 样本完成", flush=True)
+    finally:
+        pool.shutdown(cancel_futures=True)
+    return results
+
+
+def evaluate_method(config, output: Path, method, rows, known, comparison_id, *, workers=1):
     start = perf_counter()
     model = load_predictor(method, config)
     load_seconds = perf_counter() - start
@@ -57,23 +103,21 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
     errors = []
     times = []
     uncached = []
-    for row in rows:
+    if workers > 1:
+        inference = infer_llm_rows(config, model, rows, workers)
+    else:
+        inference = (infer_row(model, row) for row in rows)
+    for row, (predicted, stats) in zip(rows, inference, strict=True):
         text = row["text"]
         gold = bio_to_entities(text, row["tags"])
-        start = perf_counter()
-        predicted = model.predict(text)
-        elapsed = perf_counter() - start
-        hit = getattr(model, "last_cache_hit", False)
+        elapsed = stats["seconds"]
         times.append(elapsed)
-        if not hit:
+        if not stats["cache_hit"]:
             uncached.append(elapsed)
         predictions.append({
             "id": row["id"], "text": text, "gold": [asdict(entity) for entity in gold],
             "prediction": [asdict(entity) for entity in predicted],
-            "seconds": elapsed, "cache_hit": hit,
-            "api_requests": getattr(model, "last_requests", 0),
-            "cached_chunks": getattr(model, "last_cached_chunks", 0),
-            "llm_validation": getattr(model, "audit", None),
+            **stats,
         })
         examples.append((text, gold, predicted))
         errors.extend({"id": row["id"], "text": text, **error} for error in analyze_errors(gold, predicted))
@@ -92,6 +136,7 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
         "device": device, "cpu": cpu, "gpu": gpu, "platform": platform.platform(),
         "remote_model": config["llm"]["model"] if method == "llm" else None,
         "llm_output_mode": "text" if method == "llm" else None,
+        "workers": workers,
         "network_notes": config["experiment"]["network_notes"] if method == "llm" else None,
         "examples": len(rows), "cache_hits": len(times) - len(uncached),
         "api_requests": sum(row["api_requests"] for row in predictions),
