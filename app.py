@@ -9,7 +9,7 @@ import streamlit as st
 from ner.config import ROOT, load_config
 from ner.entities import Entity
 from ner.io import read_json, read_jsonl
-from ner.llm import OUTPUT_MODES, api_key
+from ner.llm import api_key
 from ner.predict import load_predictor
 
 LABELS = {"PER": "人名", "LOC": "地名", "ORG": "机构名"}
@@ -111,8 +111,6 @@ def run_models(config, methods, text):
                                "cache_hit": getattr(model, "last_cache_hit", False)}
         except (OSError, ValueError, RuntimeError, ImportError) as error:
             results[method] = {"error": str(error)}
-        if method == "llm":
-            results[method]["output_mode"] = config["llm"].get("output_mode", "offsets")
     st.session_state.output = (text, results)
 
 
@@ -167,10 +165,6 @@ def input_panel(config, status):
                     st.html(f'<div class="status {indicator}">{status[method]}</div>')
         state.methods = selected
         if "llm" in selected:
-            default_mode = config["llm"].get("output_mode", "offsets")
-            mode = st.radio("LLM 定位方式", list(OUTPUT_MODES), index=list(OUTPUT_MODES).index(default_mode),
-                            format_func=OUTPUT_MODES.get, horizontal=True, key="llm_mode")
-            config = config | {"llm": config["llm"] | {"output_mode": mode}}
             st.caption(f"将文本提交给 {config['llm']['model']}，未缓存的请求会消耗 API 额度。")
         if st.button("开始识别", type="primary", icon=":material/center_focus_strong:",
                      disabled=not text.strip() or not selected, use_container_width=True):
@@ -193,11 +187,7 @@ def result_panel(method, text, result):
         if result["audit"] is not None:
             audit = result["audit"]
             source = "本地缓存" if result["cache_hit"] else "API 响应"
-            if result["output_mode"] == "text":
-                positions = f"程序定位 · 已过滤 {audit['ambiguous']} 项位置不明确的提及"
-            else:
-                positions = f"已纠正 {audit['repaired']} 项位置"
-            st.caption(f"{source} · {positions} · 已过滤 {audit['invalid']} 项格式或位置错误、"
+            st.caption(f"{source} · 程序定位 · 位置不明确 {audit['ambiguous']} 项 · 已过滤 {audit['invalid']} 项无效实体、"
                        f"{audit['duplicate']} 项重复、{audit['overlap']} 项重叠")
         details, export = st.columns([3, 1.8], vertical_alignment="center")
         payload = json.dumps({"entities": [asdict(e) for e in entities]}, indent=2, ensure_ascii=False)
@@ -230,8 +220,6 @@ def recognize(config, status):
         input_panel(config, status)
     original, output = state.output
     current = bool(output) and original == state.draft and list(output) == state.methods
-    if current and "llm" in output:
-        current = output["llm"].get("output_mode", "offsets") == state.llm_mode
     with right:
         if not current:
             with st.container(border=True, key="empty_panel"):
@@ -295,10 +283,11 @@ def metrics_page(config, directory, results):
         if "llm" in results and results["llm"].get("llm_validation"):
             summary = results["llm"]
             audit = summary["llm_validation"]
-            mode = summary.get("llm_output_mode", "offsets")
-            st.caption(f"LLM 校验 · {OUTPUT_MODES[mode]} · 已纠正位置 {audit.get('repaired', 0)} 项"
-                       f" · 位置不明确 {audit.get('ambiguous', 0)} 项 · 无效 {audit['invalid']} 项"
-                       f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
+            if summary.get("llm_output_mode") == "text":
+                st.caption(f"LLM 校验 · 位置不明确 {audit['ambiguous']} 项 · 无效 {audit['invalid']} 项"
+                           f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
+            else:
+                st.caption("这条 LLM 指标来自早期的模型下标实验。重新评估后可查看程序定位指标。")
     left, right = st.columns(2, gap="medium")
     for column, title, groups in [
         (left, "各类别 F1", LABELS),

@@ -91,14 +91,14 @@ def evaluate_method(config, output: Path, method, rows, known, comparison_id):
         "sample_ids": [row["id"] for row in rows],
         "device": device, "cpu": cpu, "gpu": gpu, "platform": platform.platform(),
         "remote_model": config["llm"]["model"] if method == "llm" else None,
-        "llm_output_mode": getattr(model, "output_mode", None),
+        "llm_output_mode": "text" if method == "llm" else None,
         "network_notes": config["experiment"]["network_notes"] if method == "llm" else None,
         "examples": len(rows), "cache_hits": len(times) - len(uncached),
         "api_requests": sum(row["api_requests"] for row in predictions),
         "cached_chunks": sum(row["cached_chunks"] for row in predictions),
         "llm_validation": {
             key: sum(row["llm_validation"].get(key, 0) for row in predictions)
-            for key in ("repaired", "invalid", "duplicate", "overlap", "ambiguous")
+            for key in ("invalid", "duplicate", "overlap", "ambiguous")
         } if method == "llm" else None,
         "load_seconds": load_seconds, "wall_inference_seconds": sum(times),
         "mean_uncached_ms": 1000 * mean(uncached) if uncached else None,
