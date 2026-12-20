@@ -280,16 +280,9 @@ def metrics_page(config, directory, results):
                          f"{ms:.3f} ms" if ms is not None else "全部命中缓存"])
         table(["识别方法", "精确率 P", "召回率 R", "F1", "每条平均耗时"], rows)
         st.caption("按实体微平均，要求起点、终点和类别完全匹配。耗时排除缓存命中，API 耗时包含网络往返。")
-        if "llm" in results and results["llm"].get("llm_validation"):
-            summary = results["llm"]
-            audit = summary["llm_validation"]
-            if summary.get("workers", 1) > 1:
-                st.caption(f"DeepSeek 评估最多 {summary['workers']} 个并发。表中耗时为单条文本平均值。")
-            if summary.get("llm_output_mode") == "text":
-                st.caption(f"LLM 校验 · 位置不明确 {audit['ambiguous']} 项 · 无效 {audit['invalid']} 项"
-                           f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
-            else:
-                st.caption("这条 LLM 指标来自早期的模型下标实验。重新评估后可查看程序定位指标。")
+        llm_summary = results.get("llm", {})
+        if llm_summary.get("llm_validation") and llm_summary.get("llm_output_mode") != "text":
+            st.caption("这条 LLM 指标来自早期的模型下标实验。重新评估后可查看程序定位指标。")
     left, right = st.columns(2, gap="medium")
     for column, title, groups in [
         (left, "各类别 F1", LABELS),
