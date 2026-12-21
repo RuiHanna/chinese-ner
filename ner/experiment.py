@@ -28,11 +28,13 @@ def run_experiment(config: dict, methods: list[str], split: str, *, llm_workers:
     source = "validation" if split == "validation" else "test"
     test = read_jsonl(processed / f"{source}.jsonl")
     manifest = read_json(processed / "manifest.json")
-    if "bert" in methods:
-        settings = read_json(paths["bert_model"] / "ner_settings.json")
+    for method in ("bert", "bilstm_crf", "bert_crf"):
+        if method not in methods:
+            continue
+        settings = read_json(paths[f"{method}_model"] / "ner_settings.json")
         for name, digest in settings.get("split_sha256", {}).items():
             if manifest["split_sha256"][name] != digest:
-                raise ValueError(f"BERT 权重对应的 {name} 划分与本机不一致，请核对数据清单")
+                raise ValueError(f"{method} 权重对应的 {name} 划分与本机不一致，请核对数据清单")
     for name in ("train", source):
         if sha256(processed / f"{name}.jsonl") != manifest["split_sha256"][name]:
             raise ValueError(f"{name}.jsonl 与数据切分清单不一致，请重新预处理")

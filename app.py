@@ -13,8 +13,12 @@ from ner.llm import api_key
 from ner.predict import load_predictor
 
 LABELS = {"PER": "人名", "LOC": "地名", "ORG": "机构名"}
-METHODS = {"dictionary": "词典与规则", "bert": "BERT", "llm": "大语言模型"}
-COMPARE_NAMES = {"dictionary": "词典", "bert": "BERT", "llm": "DeepSeek"}
+METHODS = {
+    "dictionary": "词典与规则", "crf": "线性链 CRF", "bilstm_crf": "BiLSTM-CRF",
+    "bert": "BERT", "bert_crf": "BERT-CRF", "llm": "大语言模型",
+}
+COMPARE_NAMES = {**METHODS, "dictionary": "词典", "crf": "CRF", "llm": "DeepSeek"}
+NEURAL_METHODS = ("bilstm_crf", "bert", "bert_crf")
 SAMPLES = {
     "综合示例": "姚明从上海来到北京大学，与师生交流。随后，他前往清华大学参加座谈会。",
     "实体边界": "北京大学位于北京，上海交通大学位于上海。",
@@ -60,9 +64,15 @@ def table(headers, rows):
 def availability(config):
     paths = config["paths"]
     llm = config["llm"]
+    crf = paths["crf_model"]
     return {
         "dictionary": "本地可用" if paths["dictionary"].is_file() else "待构建",
-        "bert": "本地可用" if (paths["bert_model"] / "ner_settings.json").is_file() else "待加载权重",
+        "crf": "本地可用" if crf.is_file() and crf.with_suffix(".json").is_file() else "待训练",
+        **{
+            method: "本地可用" if (paths[f"{method}_model"] / "ner_settings.json").is_file()
+            else "待加载权重"
+            for method in NEURAL_METHODS
+        },
         "llm": "已配置" if llm["base_url"] and llm["model"] and api_key(llm) else "待配置",
     }
 
@@ -80,10 +90,10 @@ def header(config, status):
                 heading("模型配置")
                 for key, name in METHODS.items():
                     st.write(f"**{name}** · {status[key]}")
-                st.caption("BERT 权重目录")
-                st.code(str(config["paths"]["bert_model"].relative_to(ROOT))
-                        if config["paths"]["bert_model"].is_relative_to(ROOT)
-                        else str(config["paths"]["bert_model"]), language=None)
+                for method in NEURAL_METHODS:
+                    path = config["paths"][f"{method}_model"]
+                    st.caption(f"{METHODS[method]} 权重目录")
+                    st.code(str(path.relative_to(ROOT) if path.is_relative_to(ROOT) else path), language=None)
                 st.caption("大语言模型")
                 st.text(config["llm"]["model"])
                 st.caption("在项目根目录的 .env 文件填写密钥，保存后点击下方按钮。")
@@ -105,7 +115,12 @@ def run_models(config, methods, text):
                 model = load_predictor(method, config)
             else:
                 paths = config["paths"]
-                artifact = paths["dictionary"] if method == "dictionary" else paths["bert_model"] / "ner_settings.json"
+                artifacts = {
+                    "dictionary": paths["dictionary"],
+                    "crf": paths["crf_model"],
+                    **{key: paths[f"{key}_model"] / "ner_settings.json" for key in NEURAL_METHODS},
+                }
+                artifact = artifacts[method]
                 model = local_predictor(method, config, artifact.stat().st_mtime_ns)
             entities = model.predict(text)
             results[method] = {"entities": entities, "audit": getattr(model, "audit", None),
@@ -310,16 +325,54 @@ def comparison(config, page):
         errors_page(directory, results)
 
 
+def f1_comparison(results, groups):
+    reference = next(iter(results.values()))["metrics"]
+    headers = "".join(
+        f'<th scope="col">{label}<small>{reference[group]["support"]:,} 个</small></th>'
+        for group, label in groups.items()
+    )
+    rows = []
+    for method, summary in results.items():
+        cells = []
+        for group in groups:
+            score = f'{summary["metrics"][group]["f1"]:.2%}'
+            cells.append(
+                f'<td><span class="f1-value">{score}</span>'
+                f'<span class="f1-strip" aria-hidden="true"><i style="width:{score}"></i></span></td>'
+            )
+        rows.append(
+            f'<tr class="method-{method}"><th scope="row">{COMPARE_NAMES[method]}</th>'
+            + "".join(cells) + "</tr>"
+        )
+    st.html(
+        '<div class="f1-scroll"><table class="f1-table"><thead><tr><th scope="col">方法</th>'
+        + headers + "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
+    )
+
+
 def metrics_page(config, directory, results):
+    results = {method: results[method] for method in METHODS if method in results}
     first = next(iter(results.values()))
+    score_keys = ("precision", "recall", "f1")
+    best_scores = {key: max(summary["metrics"]["overall"][key] for summary in results.values())
+                   for key in score_keys}
+    best_time = min((summary["mean_uncached_ms"] for summary in results.values()
+                     if summary["mean_uncached_ms"] is not None), default=None)
     with st.container(border=True, key="report_overview"):
         heading("整体表现", f"{first['examples']:,} 条文本 · {first['metrics']['overall']['support']:,} 个标注实体")
         rows = []
         for key, summary in results.items():
             overall = summary["metrics"]["overall"]
+            cells = []
+            for metric in score_keys:
+                value = f"{overall[metric]:.2%}"
+                cells.append(f'<strong class="best-value">{value}</strong>'
+                             if overall[metric] == best_scores[metric] else value)
             ms = summary["mean_uncached_ms"]
-            rows.append([METHODS[key], *[f"{overall[k]:.2%}" for k in ("precision", "recall", "f1")],
-                         f"{ms:.3f} ms" if ms is not None else "全部命中缓存"])
+            time = f"{ms:.3f} ms" if ms is not None else "全部命中缓存"
+            if ms is not None and ms == best_time:
+                time = f'<strong class="best-value">{time}</strong>'
+            rows.append([METHODS[key], *cells, time])
         table(["识别方法", "精确率 P", "召回率 R", "F1", "每条平均耗时"], rows)
         st.caption("按实体微平均，要求起点、终点和类别完全匹配。耗时排除缓存命中，API 耗时包含网络往返。")
         llm_summary = results.get("llm", {})
@@ -332,25 +385,19 @@ def metrics_page(config, directory, results):
     ]:
         with column, st.container(border=True, key="report_" + next(iter(groups))):
             heading(title)
-            for key, summary in results.items():
-                if len(results) > 1:
-                    st.caption(METHODS[key])
-                for group, label in groups.items():
-                    values = summary["metrics"][group]
-                    f1 = values["f1"]
-                    st.html(f'<div class="bar-row {group}"><div>{label} <small>{values["support"]:,} 个</small>'
-                            f'<strong>{f1:.2%}</strong></div><div class="track"><div style="width:{f1:.4%}"></div></div></div>')
+            f1_comparison(results, groups)
             if "seen" in groups:
                 st.caption("训练集中出现过相同文本与类别的组合，记为已登录实体。")
     with st.expander("完整指标与对比图"):
         st.image(str(directory / "comparison.png"))
         st.download_button("下载 CSV", (directory / "comparison.csv").read_bytes(),
                            file_name=f"{directory.name}.csv", mime="text/csv")
-    training_plot = config["paths"]["bert_history"].with_name("training.png")
-    if training_plot.is_file():
-        with st.container(border=True):
-            heading("BERT 训练曲线")
-            st.image(str(training_plot))
+    for method in NEURAL_METHODS:
+        training_plot = config["paths"][f"{method}_history"].with_name("training.png")
+        if training_plot.is_file():
+            with st.container(border=True):
+                heading(f"{METHODS[method]} 训练曲线")
+                st.image(str(training_plot))
 
 
 @st.cache_data(show_spinner=False)

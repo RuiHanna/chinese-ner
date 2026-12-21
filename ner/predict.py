@@ -24,10 +24,21 @@ def load_predictor(name: str, config: dict):
     if name == "dictionary":
         options = config["dictionary"]
         return DictionaryNER(load_dictionary(config), options["tie_break_order"], options["min_length"])
+    if name == "crf":
+        from .crf import CRFNER
+
+        paths = config["paths"]
+        return CRFNER(paths["crf_model"], paths["processed"] / "train.jsonl")
     if name == "bert":
         from .bert import BertNER
 
         return BertNER(config["paths"]["bert_model"], config["bert"]["inference_device"])
+    if name in ("bilstm_crf", "bert_crf"):
+        from .neural_crf import NeuralCRF
+
+        return NeuralCRF.from_checkpoint(
+            name, config["paths"][f"{name}_model"], config[name]["inference_device"]
+        )
     if name == "llm":
         from .llm import LLMNER
 

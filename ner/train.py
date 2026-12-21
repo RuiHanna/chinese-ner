@@ -1,4 +1,5 @@
 from datetime import timedelta
+from functools import partial
 import math
 import os
 import platform
@@ -42,20 +43,18 @@ def format_progress(epoch, epochs, completed, total, loss=None, eta_seconds=None
 
 
 @torch.inference_mode()
-def validate(model, loader, rows, device, amp):
+def validate(model, loader, rows, device, amp, batch_loss):
     model.eval()
     tags = [[] for _ in rows]
     total_loss = 0.0
     total_chars = 0
-    for windows, batch in loader:
+    for items, batch in loader:
         total_chars += int((batch["labels"] != IGNORE_INDEX).sum())
-        batch.to(device)
-        labels = batch.pop("labels")
         with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
-            logits = model(**batch).logits
-            total_loss += float(loss_sum(logits, labels))
-        for window, ids in zip(windows, logits.argmax(-1).tolist(), strict=True):
-            tags[window.row].extend(BIO_LABELS[index] for index in ids[window.owned_start:window.owned_end])
+            loss, predictions = batch_loss(items, batch, decode=True)
+        total_loss += float(loss)
+        for item, ids in zip(items, predictions, strict=True):
+            tags[item.row].extend(BIO_LABELS[index] for index in ids)
     scores = evaluate(
         (row["text"], bio_to_entities(row["text"], row["tags"]),
          bio_to_entities(row["text"], prediction, strict=False))
@@ -65,9 +64,24 @@ def validate(model, loader, rows, device, amp):
 
 
 def train_bert(config: dict) -> None:
+    train_neural(config, "bert")
+
+
+def bert_batch_loss(model, device, windows, batch, *, decode=False):
+    batch.to(device)
+    labels = batch.pop("labels")
+    logits = model(**batch).logits
+    predictions = None
+    if decode:
+        predictions = [ids[window.owned_start:window.owned_end]
+                       for window, ids in zip(windows, logits.argmax(-1).tolist(), strict=True)]
+    return loss_sum(logits, labels), predictions
+
+
+def train_neural(config: dict, method: str) -> None:
     from .plots import plot_training
 
-    options = config["bert"]
+    options = config[method]
     for key in ("max_epochs", "train_batch_size", "eval_batch_size", "gradient_accumulation"):
         if options[key] < 1:
             raise ValueError(f"{key} 必须为正整数")
@@ -78,43 +92,72 @@ def train_bert(config: dict) -> None:
     amp = options["fp16"] and device.type == "cuda"
     paths = config["paths"]
     data = paths["processed"]
-    output = paths["bert_model"]
-    history_path = paths["bert_history"]
+    output = paths[f"{method}_model"]
+    history_path = paths[f"{method}_history"]
     if output.exists() or history_path.exists():
-        raise FileExistsError("已有 BERT 训练产物，请在配置中为本次运行设置新的输出路径")
+        raise FileExistsError(f"已有 {method} 训练产物，请在配置中为本次运行设置新的输出路径")
     files = {name: data / f"{name}.jsonl" for name in ("train", "validation")}
     for path in files.values():
         if not path.is_file():
             raise FileNotFoundError(f"缺少 {path}，请复制预处理数据或运行 prepare")
     split_hashes = {name: sha256(path) for name, path in files.items()}
     manifest = data / "manifest.json"
-    if manifest.is_file() and any(
-        read_hash != split_hashes[name]
-        for name, read_hash in read_json(manifest)["split_sha256"].items()
-        if name in split_hashes
-    ):
-        raise ValueError("训练或验证数据与 manifest.json 不一致，请重新复制数据")
+    if manifest.is_file():
+        expected = read_json(manifest)["split_sha256"]
+        if any(expected.get(name) != digest for name, digest in split_hashes.items()):
+            raise ValueError("训练或验证数据与 manifest.json 不一致，请重新复制数据")
     train_rows = read_jsonl(files["train"])
     validation_rows = read_jsonl(files["validation"])
     if not train_rows or not validation_rows:
         raise ValueError("训练集和验证集须包含数据")
-    tokenizer = AutoTokenizer.from_pretrained(options["pretrained"], use_fast=True)
-    encoder = CharacterEncoder(tokenizer, options["max_length"], options["context_characters"])
-    model = AutoModelForTokenClassification.from_pretrained(
-        options["pretrained"], id2label=dict(enumerate(BIO_LABELS)), label2id=LABEL_IDS,
-    ).to(device)
+    if method == "bert":
+        tokenizer = AutoTokenizer.from_pretrained(options["pretrained"], use_fast=True)
+        encoder = CharacterEncoder(tokenizer, options["max_length"], options["context_characters"])
+        model = AutoModelForTokenClassification.from_pretrained(
+            options["pretrained"], id2label=dict(enumerate(BIO_LABELS)), label2id=LABEL_IDS,
+        ).to(device)
+        training = make_windows(encoder, train_rows)
+        validation = make_windows(encoder, validation_rows)
 
-    def collate(windows):
-        return windows, encoder.batch(windows)
+        def collate(windows):
+            return windows, encoder.batch(windows)
+
+        def save(directory, options, metadata):
+            model.save_pretrained(directory)
+            tokenizer.save_pretrained(directory)
+            write_json(directory / "labels.json", LABEL_IDS)
+            write_json(directory / "ner_settings.json", {
+                "max_length": options["max_length"],
+                "context_characters": options["context_characters"],
+                "eval_batch_size": options["eval_batch_size"],
+                **metadata,
+            })
+
+        batch_loss = partial(bert_batch_loss, model, device)
+    else:
+        from .neural_crf import NeuralCRF
+
+        tagger = NeuralCRF.for_training(method, options, train_rows, device)
+        model = tagger.model
+        training = tagger.examples(train_rows)
+        validation = tagger.examples(validation_rows)
+        collate, batch_loss, save = tagger.collate, tagger.batch_loss, tagger.save
 
     train_loader = DataLoader(
-        make_windows(encoder, train_rows), batch_size=options["train_batch_size"],
+        training, batch_size=options["train_batch_size"],
         shuffle=True, collate_fn=collate, generator=torch.Generator().manual_seed(config["seed"]),
     )
     valid_loader = DataLoader(
-        make_windows(encoder, validation_rows), batch_size=options["eval_batch_size"], collate_fn=collate,
+        validation, batch_size=options["eval_batch_size"], collate_fn=collate,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=options["learning_rate"],
+    parameters = model.parameters()
+    if method == "bert_crf":
+        parameters = [
+            {"params": model.backbone.parameters()},
+            {"params": list(model.classifier.parameters()) + list(model.crf.parameters()),
+             "lr": options["head_learning_rate"]},
+        ]
+    optimizer = torch.optim.AdamW(parameters, lr=options["learning_rate"],
                                   weight_decay=options["weight_decay"])
     accumulation = options["gradient_accumulation"]
     epochs = options["max_epochs"]
@@ -132,7 +175,7 @@ def train_bert(config: dict) -> None:
     except FileNotFoundError:
         commit = None
     write_json(history_path.with_name("run.json"), {
-        "seed": config["seed"], "settings": options, "device": str(device), "fp16_active": amp,
+        "method": method, "seed": config["seed"], "settings": options, "device": str(device), "fp16_active": amp,
         "hardware": torch.cuda.get_device_name(device) if device.type == "cuda" else platform.processor(),
         "pytorch": str(torch.__version__), "cuda_build": torch.version.cuda,
         "git_commit": commit,
@@ -150,14 +193,12 @@ def train_bert(config: dict) -> None:
         epoch_start = monotonic()
         next_report = epoch_start
         print(format_progress(epoch, epochs, 0, batches), file=sys.stderr, flush=True)
-        for step, (_, batch) in enumerate(train_loader, 1):
+        for step, (items, batch) in enumerate(train_loader, 1):
             chars = int((batch["labels"] != IGNORE_INDEX).sum())
             total_chars += chars
             update_chars += chars
-            batch.to(device)
-            labels = batch.pop("labels")
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
-                loss = loss_sum(model(**batch).logits, labels)
+                loss, _ = batch_loss(items, batch)
             scaler.scale(loss).backward()
             total_loss += float(loss.detach())
             if step % accumulation == 0 or step == batches:
@@ -186,20 +227,14 @@ def train_bert(config: dict) -> None:
                 next_report = now + report_interval
 
         print(f"Epoch {epoch}/{epochs} 验证中…", flush=True)
-        val_loss, scores = validate(model, valid_loader, validation_rows, device, amp)
+        val_loss, scores = validate(model, valid_loader, validation_rows, device, amp, batch_loss)
         record = {
             "epoch": epoch, "train_loss": total_loss / total_chars, "validation_loss": val_loss,
             "precision": scores["precision"], "recall": scores["recall"], "f1": scores["f1"],
         }
         if scores["f1"] > best:
             best = scores["f1"]
-            model.save_pretrained(output)
-            tokenizer.save_pretrained(output)
-            write_json(output / "labels.json", LABEL_IDS)
-            write_json(output / "ner_settings.json", {
-                "max_length": options["max_length"],
-                "context_characters": options["context_characters"],
-                "eval_batch_size": options["eval_batch_size"],
+            save(output, options, {
                 "best_epoch": epoch,
                 "split_sha256": split_hashes,
             })

@@ -53,9 +53,9 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
  border:0;box-shadow:0 4px 10px #5544d324}
 .st-key-input_panel button[kind=primary] p {font-size:16px;font-weight:600;letter-spacing:1px}
 .st-key-input_panel button[kind=primary]:hover {filter:brightness(1.07)}
-.PER,.seen {--color:#5846d2;--tint:#f0edff;--point:#7966ed}
-.LOC,.unseen {--color:#057967;--tint:#e3f7f1;--point:#12af91}
-.ORG {--color:#a7500b;--tint:#fff1df;--point:#ed953c}
+.PER {--color:#5846d2;--tint:#f0edff}
+.LOC {--color:#057967;--tint:#e3f7f1}
+.ORG {--color:#a7500b;--tint:#fff1df}
 .counts {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:4px 0}
 .count {display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;padding:10px;color:var(--color);
  background:var(--tint);border-radius:10px;font-size:14px;font-weight:600}
@@ -63,10 +63,11 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 .count strong {margin-left:auto;max-width:100%;font-size:20px;line-height:1.15;font-weight:650;
  font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .st-key-model_previews [data-testid="stHorizontalBlock"] {
- display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));align-items:stretch;gap:1rem;
+ display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,max(260px,calc((100% - 2rem)/3))),1fr));
+ align-items:stretch;gap:1rem;
 }
 .st-key-model_previews [data-testid="stColumn"] {width:100%!important;min-width:0!important}
-.st-key-model_previews .passage {height:150px}
+.st-key-model_previews .passage {min-height:150px;max-height:240px}
 .passage {font-size:17px;line-height:2.35;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px 2px 20px;
  border-bottom:1px solid var(--line);max-height:360px;overflow:auto;color:#26324c}
 .tag {color:var(--color);background:var(--tint);border-radius:6px;padding:0 6px;font-weight:600;
@@ -82,6 +83,7 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 .ner-table th {position:sticky;top:0;background:#f7f8fc;color:#62708a;font-size:13px;font-weight:600}
 .ner-table td {color:#43506a;border-top:1px solid #edf0f6}
 .ner-table td:first-child {font-weight:600;color:#26324c}
+.ner-table .best-value {font-weight:750;color:var(--ink)}
 .ner-table tr:hover {background:#fbfcff}
 .st-key-report_entity_comparison .ner-table td,.st-key-report_entity_comparison .ner-table th {padding:10px}
 .st-key-report_entity_comparison .ner-table td:first-child {max-width:16rem;white-space:normal;overflow-wrap:anywhere}
@@ -90,11 +92,28 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
 .stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stCaptionContainer"] p {color:#697790;font-size:13px;line-height:1.65}
 .st-key-input_panel textarea {background:#fafbfe}
 .empty-result {color:var(--muted);padding:100px 0;text-align:center}
-.bar-row {padding:6px 0;color:#37445d;font-size:15px}
-.bar-row small {color:var(--muted);margin-left:6px}
-.bar-row strong {float:right;font-variant-numeric:tabular-nums}
-.track {height:10px;background:#eff2f7;border-radius:5px;margin-top:9px;overflow:hidden}
-.track div {background:var(--point);height:100%;border-radius:5px}
+.f1-scroll {overflow-x:auto}
+.f1-table {width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+.f1-table th,.f1-table td {padding:9px 7px;text-align:center;vertical-align:middle;white-space:nowrap}
+.f1-table th:first-child {text-align:left}
+.f1-table thead th {background:#f7f8fc;color:#475470;font-size:13px;font-weight:600}
+.f1-table thead th:first-child {border-radius:8px 0 0 8px}
+.f1-table thead th:last-child {border-radius:0 8px 8px 0}
+.f1-table thead small {display:block;margin-top:2px;color:var(--muted);font-size:11px;font-weight:400}
+.f1-table tbody tr+tr {border-top:1px solid #edf0f6}
+.f1-table tbody th {color:#26324c;font-weight:600}
+.f1-table tbody th::before {
+  content:"";display:inline-block;width:8px;height:8px;margin-right:7px;border-radius:50%;background:var(--method-color);
+}
+.method-dictionary {--method-color:#687991}
+.method-crf {--method-color:#108575}
+.method-bilstm_crf {--method-color:#1475b1}
+.method-bert {--method-color:#6e56d4}
+.method-bert_crf {--method-color:#ac4371}
+.method-llm {--method-color:#b55e18}
+.f1-value {color:#37445d}
+.f1-strip {display:block;width:48px;height:3px;margin:4px auto 0;border-radius:3px;background:#edf0f6;overflow:hidden}
+.f1-strip i {display:block;height:100%;border-radius:inherit;background:var(--method-color)}
 @media (max-width:1080px) {
   .stMainBlockContainer {padding:0 1.5rem 2rem}
   .count {padding:10px;gap:5px}
@@ -111,7 +130,7 @@ body, .stApp, .stApp p, .stApp button, .stApp textarea, .stApp input, .stApp sel
   .counts {gap:6px}
   .count {padding:8px;font-size:13px}
   .count strong {font-size:19px}
-  .st-key-model_previews .passage {height:auto;max-height:220px}
+  .st-key-model_previews .passage {min-height:0;max-height:220px}
   .ner-table td,.ner-table th {padding:10px}
   .st-key-report_entity_comparison .ner-table td,.st-key-report_entity_comparison .ner-table th {padding:8px 6px}
   .st-key-nav button p {font-size:13px}

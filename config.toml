@@ -4,8 +4,13 @@ seed = 42
 raw = "data/raw"
 processed = "data/processed"
 dictionary = "artifacts/dictionary.json"
+crf_model = "artifacts/crf/model.crfsuite"
+bilstm_crf_model = "artifacts/bilstm-crf/best"
+bilstm_crf_history = "artifacts/bilstm-crf/history.csv"
 bert_model = "artifacts/bert/best"
 bert_history = "artifacts/bert/history.csv"
+bert_crf_model = "artifacts/bert-crf/best"
+bert_crf_history = "artifacts/bert-crf/history.csv"
 results = "artifacts/results"
 llm_cache = "artifacts/cache/llm.sqlite3"
 
@@ -30,6 +35,29 @@ sha256 = "2be8e580bcb22e9086e4403d82a7ec0f6e18019ebef35b0fd52941724bdf89a3"
 min_length = 2
 tie_break_order = ["PER", "LOC", "ORG"]
 
+[crf]
+max_iterations = 60
+l1 = 0.05
+l2 = 0.1
+
+[bilstm_crf]
+embedding_dim = 128
+hidden_size = 128
+num_layers = 1
+dropout = 0.2
+min_char_frequency = 2
+max_epochs = 10
+train_batch_size = 32
+eval_batch_size = 64
+gradient_accumulation = 1
+learning_rate = 0.001
+weight_decay = 0.01
+warmup_fraction = 0.05
+max_grad_norm = 5.0
+fp16 = false
+train_device = "auto"
+inference_device = "cpu"
+
 [bert]
 pretrained = "google-bert/bert-base-chinese"
 max_length = 256
@@ -39,6 +67,23 @@ train_batch_size = 16
 eval_batch_size = 32
 gradient_accumulation = 2
 learning_rate = 0.00003
+weight_decay = 0.01
+warmup_fraction = 0.1
+max_grad_norm = 1.0
+fp16 = true
+train_device = "auto"
+inference_device = "cpu"
+
+[bert_crf]
+pretrained = "google-bert/bert-base-chinese"
+max_length = 256
+context_characters = 24
+max_epochs = 3
+train_batch_size = 8
+eval_batch_size = 16
+gradient_accumulation = 4
+learning_rate = 0.00003
+head_learning_rate = 0.001
 weight_decay = 0.01
 warmup_fraction = 0.1
 max_grad_norm = 1.0

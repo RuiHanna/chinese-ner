@@ -7,7 +7,12 @@ from .config import ROOT, load_config
 from .data import download_msra, prepare_msra
 from .predict import load_predictor, train_dictionary
 
-METHODS = ("dictionary", "bert", "llm")
+METHODS = ("dictionary", "crf", "bilstm_crf", "bert", "bert_crf", "llm")
+TRAIN_COMMANDS = {
+    "train-bert": ("bert", "BERT"),
+    "train-bilstm-crf": ("bilstm_crf", "BiLSTM-CRF"),
+    "train-bert-crf": ("bert_crf", "BERT-CRF"),
+}
 
 
 def main() -> None:
@@ -17,8 +22,10 @@ def main() -> None:
     commands.add_parser("download", help="下载 MSRA BIO 文件并校验")
     commands.add_parser("prepare", help="生成统一 JSONL 数据与划分统计")
     commands.add_parser("build-dictionary", help="仅从训练集构建实体词典")
-    train = commands.add_parser("train-bert", help="训练 BERT，保存验证集 F1 最佳权重")
-    train.add_argument("--device", choices=("cpu", "cuda", "auto"), help="覆盖配置中的训练设备")
+    commands.add_parser("train-crf", help="在 CPU 上用训练集训练线性链 CRF")
+    for command, (_, name) in TRAIN_COMMANDS.items():
+        train = commands.add_parser(command, help=f"训练 {name}，保存验证集 F1 最佳权重")
+        train.add_argument("--device", choices=("cpu", "cuda", "auto"), help="覆盖配置中的训练设备")
     predict = commands.add_parser("predict", help="对单段文本执行推理")
     predict.add_argument("--method", choices=METHODS, required=True)
     predict.add_argument("--text", required=True)
@@ -38,12 +45,17 @@ def main() -> None:
                 print(json.dumps(prepare_msra(config), ensure_ascii=False, indent=2))
             case "build-dictionary":
                 print(train_dictionary(config))
-            case "train-bert":
-                from .train import train_bert
+            case "train-crf":
+                from .crf import train_crf
 
+                train_crf(config)
+            case command if command in TRAIN_COMMANDS:
+                from .train import train_neural
+
+                method, _ = TRAIN_COMMANDS[command]
                 if args.device:
-                    config["bert"]["train_device"] = args.device
-                train_bert(config)
+                    config[method]["train_device"] = args.device
+                train_neural(config, method)
             case "predict":
                 model = load_predictor(args.method, config)
                 print(json.dumps([asdict(entity) for entity in model.predict(args.text)], ensure_ascii=False))
