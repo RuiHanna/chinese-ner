@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from safetensors.torch import load_model, save_model
+from safetensors.torch import load_file, save_file
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence, pad_sequence
@@ -92,21 +92,24 @@ class NeuralCRF:
             encoder = CharacterEncoder(tokenizer, options["max_length"], options["context_characters"])
             backbone = AutoModel.from_config(AutoConfig.from_pretrained(directory, local_files_only=True),
                                              add_pooling_layer=False)
-            predictor = cls(method, BertCRF(backbone), device, encoder=encoder,
-                            batch_size=options["eval_batch_size"])
+            model = BertCRF(backbone)
+            inputs = {"encoder": encoder, "batch_size": options["eval_batch_size"]}
         else:
             vocab = read_json(directory / "vocab.json")
             model = BiLSTMCRF(len(vocab) + 2, **{key: options[key] for key in BILSTM_SETTINGS})
-            predictor = cls(method, model, device, vocab=vocab)
-        load_model(predictor.model, str(directory / "model.safetensors"), device=str(device))
-        predictor.model.eval()
-        return predictor
+            inputs = {"vocab": vocab}
+        model.load_state_dict(load_file(str(directory / "model.safetensors")))
+        return cls(method, model.eval(), device, **inputs)
 
     def save(self, directory: Path, options: dict, metadata: dict) -> None:
-        directory.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=directory) as scratch:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=directory.parent) as scratch:
             weights = Path(scratch) / "model.safetensors"
-            save_model(self.model, str(weights))
+            # cuDNN can store LSTM parameters as slices of a shared flat buffer.
+            state = {name: value.to(device="cpu", copy=True, memory_format=torch.contiguous_format)
+                     for name, value in self.model.state_dict().items()}
+            save_file(state, str(weights))
+            directory.mkdir(exist_ok=True)
             weights.replace(directory / weights.name)
         if self.encoder is None:
             write_json(directory / "vocab.json", self.vocab)

@@ -59,6 +59,25 @@ class NeuralCRFTests(unittest.TestCase):
         with torch.no_grad():
             torch.testing.assert_close(tagger.emissions([short])[0], tagger.emissions([short, long])[0, :2])
 
+    def test_bilstm_checkpoint_with_flattened_parameter_storage(self):
+        settings = {"min_char_frequency": 1, "embedding_dim": 4, "hidden_size": 5,
+                    "num_layers": 1, "dropout": 0.0}
+        method = "bilstm_crf"
+        tagger = NeuralCRF.for_training(method, settings, [{"text": "北京大学"}], torch.device("cpu"))
+        # Reproduce the disjoint views into a flat buffer created by cuDNN on CUDA.
+        with torch.no_grad():
+            weights = list(tagger.model.lstm.parameters())
+            flat = torch.cat([weight.flatten() for weight in weights])
+            for weight, chunk in zip(weights, flat.split([weight.numel() for weight in weights]), strict=True):
+                weight.set_(chunk.view_as(weight))
+
+        with TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "checkpoint"
+            tagger.save(checkpoint, settings, {"best_epoch": 1})
+            reloaded = NeuralCRF.from_checkpoint(method, checkpoint, "cpu")
+            torch.testing.assert_close(reloaded.model.state_dict(), tagger.model.state_dict())
+            self.assertEqual(reloaded.predict("北京大学"), tagger.predict("北京大学"))
+
     def test_bert_crf_checkpoint_keeps_entity_across_windows(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / "pretrained"
