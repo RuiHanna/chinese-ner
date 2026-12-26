@@ -123,8 +123,9 @@ def run_models(config, methods, text):
                 artifact = artifacts[method]
                 model = local_predictor(method, config, artifact.stat().st_mtime_ns)
             entities = model.predict(text)
-            results[method] = {"entities": entities, "audit": getattr(model, "audit", None),
-                               "cache_hit": getattr(model, "last_cache_hit", False)}
+            results[method] = {"entities": entities}
+            if method == "llm":
+                results[method].update(raw_chunks=model.raw_chunks, audit=model.audit)
         except (OSError, ValueError, RuntimeError, ImportError) as error:
             results[method] = {"error": str(error)}
     st.session_state.output = (text, results)
@@ -253,12 +254,58 @@ def compare_entities(results):
         st.caption("位置从 0 开始，左闭右开。同一行对照原文中同一处实体，横线表示该方法没有返回这一位置。")
 
 
-def show_llm_diagnostics(result):
-    audit = result.get("audit")
-    if audit and any(audit.values()):
-        source = "本地缓存" if result["cache_hit"] else "API 响应"
-        st.caption(f"DeepSeek · {source} · 位置不明确 {audit['ambiguous']} 项 · 无效 {audit['invalid']} 项"
-                   f" · 重复 {audit['duplicate']} 项 · 重叠 {audit['overlap']} 项")
+def raw_entity_rows(text, chunks):
+    """Keep the model's offsets intact, even for malformed rows or out-of-bounds spans."""
+    rows = []
+    for chunk in chunks:
+        offset = chunk["offset"]
+        window = text[offset:offset + chunk["length"]]
+        for item in chunk["entities"]:
+            row = item if isinstance(item, dict) else {"text": json.dumps(item, ensure_ascii=False)}
+            start, end = row.get("start"), row.get("end")
+            valid = type(start) is int and type(end) is int and 0 <= start < end <= len(window)
+            cells = [escape(str(row.get(key, "—"))) for key in ("text", "label", "start", "end")]
+            cells.append(escape(window[start:end]) if valid else "无效位置")
+            if len(chunks) > 1:
+                cells.insert(0, offset)
+            rows.append(cells)
+    return rows
+
+
+def show_llm_diagnostics(text, result):
+    chunks = result.get("raw_chunks")
+    if not chunks:
+        return
+    entities, audit = result["entities"], result["audit"]
+    with st.expander("DeepSeek · 系统校验前后明细"):
+        st.caption("位置从 0 开始，采用左闭右开区间。位置有误时，仅当实体文本在当前窗口内唯一匹配才纠正。"
+                   "系统还会过滤无效、重复和重叠的实体。")
+        headers = ["实体文本", "类别", "起点", "终点"]
+        raw_headers = [*headers, "对应原文"]
+        if len(chunks) > 1:
+            raw_headers.insert(0, "窗口起点")
+            st.caption("校验前保留各窗口的局部位置，加上窗口起点即可换算成全文位置。"
+                       "相邻窗口可能包含相同上下文，校验后按全文位置合并。")
+        before, after = st.columns([1.25, 1], gap="medium")
+        with before:
+            rows = raw_entity_rows(text, chunks)
+            heading("校验前", f"模型返回 {len(rows)} 项")
+            if rows:
+                table(raw_headers, rows)
+        with after:
+            heading("校验后", f"保留 {len(entities)} 个实体")
+            if entities:
+                table(headers, [[escape(e.text), e.label, e.start, e.end] for e in entities])
+        names = {"corrected": "纠正位置", "ambiguous": "位置不明确", "invalid": "无效",
+                 "duplicate": "重复", "overlap": "重叠"}
+        notes = [f"{name} {audit[key]} 项" for key, name in names.items() if audit.get(key)]
+        if notes:
+            st.caption(" · ".join(notes))
+        payload = {"text": text, "raw_chunks": chunks, "entities": [asdict(e) for e in entities],
+                   "audit": audit}
+        st.download_button("导出校验前后 JSON", json.dumps(payload, ensure_ascii=False, indent=2),
+                           file_name="llm_validation.json", mime="application/json",
+                           icon=":material/download:", key="save_llm_validation", on_click="ignore")
 
 
 def recognize(config, status):
@@ -283,8 +330,6 @@ def recognize(config, status):
         elif len(output) == 1:
             method, result = next(iter(output.items()))
             result_panel(method, original, result)
-            if method == "llm":
-                show_llm_diagnostics(result)
         else:
             compare_entities(output)
     if current and len(output) > 1:
@@ -292,8 +337,8 @@ def recognize(config, status):
             for column, (method, result) in zip(st.columns(len(output)), output.items(), strict=True):
                 with column:
                     result_panel(method, original, result, preview=True)
-        if "llm" in output:
-            show_llm_diagnostics(output["llm"])
+    if current and "llm" in output:
+        show_llm_diagnostics(original, output["llm"])
 
 
 def comparison(config, page):
@@ -350,8 +395,34 @@ def f1_comparison(results, groups):
     )
 
 
+def llm_validation_table(summary):
+    before = summary["before_validation"]
+    after = summary["metrics"]["overall"]
+    keys = ("tp", "fp", "fn", "precision", "recall", "f1")
+    rows = []
+    for label, scores in (("校验前", before), ("校验后", after)):
+        cells = [label]
+        for key in keys:
+            value = scores[key]
+            display = f"{value:,}" if key in ("tp", "fp", "fn") else f"{value:.2%}"
+            best = min if key in ("fp", "fn") else max
+            cells.append(f'<strong class="best-value">{display}</strong>'
+                         if value == best(before[key], after[key]) else display)
+        rows.append(cells)
+    with st.container(border=True, key="report_llm_validation"):
+        heading("DeepSeek 系统校验前后对比", "同一批模型响应")
+        table(["阶段", "正确 TP", "误检 FP", "漏检 FN", "精确率 P", "召回率 R", "F1"], rows)
+        corrected = (summary.get("llm_validation") or {}).get("corrected", 0)
+        note = f"共纠正 {corrected:,} 项位置。" if corrected else ""
+        st.caption("校验前按原始起点划分窗口归属，每个标注实体只计一次正确。错位、重复和无效项"
+                   "（含非法起点）均计为误检。校验后仅在窗口内唯一匹配时纠正位置，并过滤无效、重复和"
+                   "重叠的实体。" + note + "方法对比采用校验后结果。")
+
+
 def metrics_page(config, directory, results):
     results = {method: results[method] for method in METHODS if method in results}
+    llm = results.get("llm", {})
+    paired = llm.get("llm_output_mode") == "offsets" and bool(llm.get("before_validation"))
     first = next(iter(results.values()))
     score_keys = ("precision", "recall", "f1")
     best_scores = {key: max(summary["metrics"]["overall"][key] for summary in results.values())
@@ -372,12 +443,16 @@ def metrics_page(config, directory, results):
             time = f"{ms:.3f} ms" if ms is not None else "全部命中缓存"
             if ms is not None and ms == best_time:
                 time = f'<strong class="best-value">{time}</strong>'
-            rows.append([METHODS[key], *cells, time])
+            name = METHODS[key]
+            if key == "llm":
+                name = "DeepSeek（校验后）" if paired else "DeepSeek（历史结果）"
+            rows.append([name, *cells, time])
         table(["识别方法", "精确率 P", "召回率 R", "F1", "每条平均耗时"], rows)
         st.caption("按实体微平均，要求起点、终点和类别完全匹配。耗时排除缓存命中，API 耗时包含网络往返。")
-        llm_summary = results.get("llm", {})
-        if llm_summary.get("llm_validation") and llm_summary.get("llm_output_mode") != "text":
-            st.caption("这条 LLM 指标来自早期的模型下标实验。重新评估后可查看程序定位指标。")
+        if llm and not paired:
+            st.caption("此范围的 DeepSeek 指标来自历史实验，未记录成对的校验前后指标。")
+    if paired:
+        llm_validation_table(llm)
     left, right = st.columns(2, gap="medium")
     for column, title, groups in [
         (left, "各类别 F1", LABELS),

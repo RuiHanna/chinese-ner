@@ -166,18 +166,22 @@ NER_API_KEY=你的DeepSeek密钥
 保存后，在页面右上角点击「模型配置 → 重新检查配置」。已配置表示本机检测到凭据。选中大语言模型并点击「开始识别」才会按需调用 API。批量评价前，可以先用单条文本确认接口与返回格式。 [DeepSeek API 文档](https://api-docs.deepseek.com/zh-cn/)
 
 ```powershell
-python -m ner predict --method llm --text "李华从上海前往北京大学。"
+python -m ner predict --method llm --text "李华从上海前往北京大学。" --show-validation
 ```
 
-DeepSeek 按原文顺序逐次输出 `text` 和 `label`，重复出现也分别输出。程序校验 JSON、类别和原文匹配，从前往后和从后往前各对齐一次。在两次对齐中得到同一起点的提及可以确定位置。整组无法按顺序对齐时，保留原文中只出现一次的实体，并处理重叠。页面报告无法定位和各类过滤次数。最终导出统一包含从 0 开始的左闭右开位置 `start`、`end`。
+DeepSeek 使用 `ner/offsets.py` 中的零样本提示，按出现次序逐项返回 `text`、`label`、`start` 和 `end`。窗口内的下标从 0 开始，左闭右开。同名实体只要原始下标正确，就逐次保留。若下标错误或缺失，仅当该文本在当前窗口内恰好出现一次时才纠正。系统不改类别，不扩展实体，不猜测同名文本的位置。无效项被过滤，重复项只保留一份。重叠按起点靠前、同起点较长、同区间按类别字母序的规则处理。
 
-连接错误、限流、服务端错误和整体响应解析失败走有限重试。成功的模型响应按请求内容缓存到 SQLite，再次命中时仍由程序定位。早期要求模型提供下标的提示词对应不同的缓存键。
+连接错误、限流、服务端错误和整体响应解析失败走有限重试。成功响应按接口和完整请求内容缓存到 SQLite。旧版两字段提示与本版的缓存键不同，首次使用新版可能产生费用。命中缓存时重新执行相同校验，密钥不写入结果。
 
 长文本每 96 个字符分段，两侧各带最多 12 个字符的上下文。每段只保留起点属于本段的实体，并将下标恢复到原文坐标。分段可独立命中缓存，实际请求次数包含重试。跨段且超出上下文的长实体仍可能出现边界误差。
 
 默认种子 42 的 200 条测试子集包含 `test-000512`。该样本有 2,427 个字符，包含 643 个实体，占子集 921 个实体的约 70%。按实体微平均时，这条样本影响很大。报告中应同时列出完整测试集结果，并注明子集与全量的类别分布差异。
 
 ## 5. 实验与界面
+
+本次实验的六方法指标和 DeepSeek 校验前后对照分别保存在 [完整测试集](reports/full/) 与 [固定 200 条](reports/subset/) 的 CSV 文件中。校验前后均来自同一批四字段响应。公开汇总只含统计值，原文、逐条预测、缓存和密钥均保存在本机。
+
+备齐六种方法的全量和子集预测后，在仓库根目录运行 `python -m scripts.verify_report`。该命令不访问 API，逐条核对 ID、原文、实体级计数和两个范围的 DeepSeek 响应，并重算 BERT 配对命中、纠偏新增与损失的匹配数、固定子集中实体最密集的一条及其余样本的得分。输出为 `artifacts/results/report_checks.json`，此次报告的汇总副本见 [report_checks.json](reports/report_checks.json)。
 
 ```powershell
 # 本机词典和 CRF 基线
@@ -187,12 +191,19 @@ python -m ner evaluate --split subset --methods dictionary crf
 # 权重传回本机后，评价本地方法的完整测试集
 python -m ner evaluate --split full --methods dictionary crf bilstm_crf bert bert_crf
 
-# 配置好 API 后，手动执行同一固定子集的六方法对照
-python -m ner evaluate --split subset --methods dictionary crf bilstm_crf bert bert_crf llm
+python -m ner evaluate --split subset --methods dictionary crf bilstm_crf bert bert_crf
+
+# 以下全量命令可能付费。只在需要生成全量结果时执行
+python -m ner evaluate --split full --methods llm --llm-workers 48
+
+# 按原有样本 ID 从全量预测离线提取固定子集，无需密钥
+python -m ner evaluate --split subset --methods llm --from-full
 python -m streamlit run app.py
 ```
 
-LLM 批量评估可以用 `--llm-workers` 指定请求并发数。程序会先验证一个样本，再启动并发，并按样本 ID 原顺序输出。用同一配置先跑子集，再跑全量，可以复用子集响应。报告记录并发数，平均耗时仍按各文本的实际处理时间计算。
+批量评估用 `--llm-workers` 指定并发数。先验证一个样本，再启动并发，按样本原顺序输出。若只想在线评估 200 条，可单独执行 `python -m ner evaluate --split subset --methods llm`。从全量提取的子集不产生第二轮网络耗时。
+
+两次评价使用同一批响应。校验前将原始下标换算到全文，排除起点合法但只属于相邻窗口的上下文项。每个金标至多匹配一次，四字段须一致。错位、缺项、重复等未匹配候选计入 FP，未命中的金标计入 FN。校验后使用纠偏、过滤、去重及消解重叠后的实体，六方法主表采用这一结果。每个范围的 `llm/predictions.jsonl` 保留原始窗口及最终预测，`llm/validation_comparison.csv` 和 `llm/summary.json` 提供前后指标。窗口校验次数含上下文，不能直接当作新增的正确实体数。
 
 评价要求实体的起点、终点与类别完全匹配。整体指标按实体累计 TP、FP、FN 后做微平均。已登录实体定义为训练集中出现过的「原文字符串、类别」组合，预测和金标分别按同一词汇表分组。错误分析优先配对边界相同但类别错误的实体，其次匹配同类别中位置重叠的实体，余项归为漏检和误检。不同错误类型的配对只用于案例分析。
 
@@ -210,6 +221,6 @@ LLM 批量评估可以用 `--llm-workers` 指定请求并发数。程序会先�
 | `ner/crf.py` | 线性链 CRF 字符特征、训练和推理 |
 | `ner/bert.py`、`ner/train.py` | BERT 字符对齐、推理和神经网络训练流程 |
 | `ner/neural_crf.py`、`ner/sequence_crf.py` | BiLSTM-CRF、BERT-CRF、BIO 约束及 Viterbi 解码 |
-| `ner/llm.py` | 提示词、响应校验、重试和缓存 |
+| `ner/llm.py`、`ner/offsets.py` | 提示词、四字段校验、重试和缓存 |
 | `ner/experiment.py`、`ner/plots.py` | 对照实验、性能记录和图表 |
 | `app.py` | Streamlit 界面 |

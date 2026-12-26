@@ -29,10 +29,13 @@ def main() -> None:
     predict = commands.add_parser("predict", help="对单段文本执行推理")
     predict.add_argument("--method", choices=METHODS, required=True)
     predict.add_argument("--text", required=True)
+    predict.add_argument("--show-validation", action="store_true", help="输出 LLM 原始窗口和校验后实体")
     evaluate = commands.add_parser("evaluate", help="评价指定方法并保存指标、案例和图表")
     evaluate.add_argument("--methods", choices=METHODS, nargs="+", required=True)
     evaluate.add_argument("--split", choices=("validation", "full", "subset"), required=True)
     evaluate.add_argument("--llm-workers", type=int, default=1, help="大语言模型评估的并发数")
+    evaluate.add_argument("--from-full", action="store_true",
+                          help="仅用于 subset，从同一数据划分的 full 预测中离线提取，不加载模型或调用 API")
     args = parser.parse_args()
     config = load_config(args.config)
 
@@ -57,12 +60,17 @@ def main() -> None:
                     config[method]["train_device"] = args.device
                 train_neural(config, method)
             case "predict":
+                if args.show_validation and args.method != "llm":
+                    raise ValueError("--show-validation 只适用于 llm")
                 model = load_predictor(args.method, config)
-                print(json.dumps([asdict(entity) for entity in model.predict(args.text)], ensure_ascii=False))
+                entities = [asdict(entity) for entity in model.predict(args.text)]
+                result = {"raw_chunks": model.raw_chunks, "entities": entities, "audit": model.audit} if args.show_validation else entities
+                print(json.dumps(result, ensure_ascii=False))
             case "evaluate":
                 from .experiment import run_experiment
 
-                run_experiment(config, args.methods, args.split, llm_workers=args.llm_workers)
+                run_experiment(config, args.methods, args.split, llm_workers=args.llm_workers,
+                               from_full=args.from_full)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"运行失败：{error}\n")
 
